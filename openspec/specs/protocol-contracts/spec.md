@@ -1,0 +1,352 @@
+# protocol-contracts
+
+## Purpose
+
+HTTP/Go 解包、请求别名、字段契约与对外协议对齐的行为规格。 Guards wire formats between python_ai_talk and sibling services.
+
+<!-- migrated-from: event-id-string-contract, feedback-api-alignment, go-http-response-unwrap, http-api-alignment, python-request-snake-accept, request-alias-annotated, request-device-no-annotated-alias, request-device-no-inline-alias, shared-protocol-constants -->
+
+## Requirements
+
+### Requirement: Event dictionary normalizes IDs as strings
+
+The system SHALL normalize event identity fields to strings when loading the event dictionary from the history service. Specifically, `event_id` and `parent_id` SHALL be strings (empty string when the source value is missing or null). Downstream consumers MUST NOT need to coerce these fields for equality or set membership.
+
+#### Scenario: Numeric id from Go becomes string event_id
+
+- **WHEN** history-service returns an option with `"id": 52` and `"parentId": 10`
+- **THEN** the normalized dictionary entry SHALL contain `event_id` equal to `"52"` and `parent_id` equal to `"10"` (both of type string)
+
+#### Scenario: Missing id becomes empty string
+
+- **WHEN** an option lacks `id` or `id` is null
+- **THEN** the normalized entry SHALL use `event_id` equal to `""` (string) and MUST NOT use the literal `"None"`
+
+### Requirement: Tip request event_id is string
+
+The tip stream request model SHALL declare `event_id` as a string, aligned with the Go tip client contract.
+
+#### Scenario: Tip request accepts string event_id
+
+- **WHEN** a client POSTs tip stream body with `"event_id": "52"`
+- **THEN** validation SHALL succeed and graph state / prompts SHALL observe a string `event_id`
+
+#### Scenario: Tip schema rejects non-coercible event_id types when applicable
+
+- **WHEN** a client sends an `event_id` that cannot be represented as a string identifier under the request model rules
+- **THEN** the API SHALL reject the request with a validation error
+
+### Requirement: Data requirement and history filter use string event_ids
+
+Data-requirement judgment and filtered history fetch SHALL treat `event_ids` as a list of strings. Validity checks against the event dictionary SHALL compare in string space. Outbound query parameters to Go MAY still serialize as a comma-separated string.
+
+#### Scenario: Judge keeps only IDs present in dictionary as strings
+
+- **WHEN** the LLM returns `event_ids` that include both valid and invalid IDs (numbers or digit strings)
+- **THEN** the node SHALL coerce candidates to strings, retain only IDs present in the dictionary, and store `event_ids` as `List[str]`
+
+#### Scenario: Filtered history receives string event_ids
+
+- **WHEN** `get_filtered_history_events` is called with `event_ids=["1","2"]`
+- **THEN** the client SHALL send query `eventIds=1,2` without requiring integer-typed list elements in Python
+
+### Requirement: Vector store and cache compare event_id as string
+
+Event vector store helpers and event dictionary cache change detection SHALL resolve and compare `event_id` values as strings so that `52` and `"52"` are not treated as different events after normalization.
+
+#### Scenario: Cache diff uses string identity
+
+- **WHEN** the previous dictionary and the new dictionary refer to the same logical event whose IDs were normalized to strings
+- **THEN** change detection SHALL NOT report that event as both removed and added solely due to int/str mismatch
+
+#### Scenario: Vector helpers stringify resolved event_id
+
+- **WHEN** `_resolve_event_id_name` (or equivalent) reads an event whose `event_id` or legacy `id` is a number
+- **THEN** the returned event id SHALL be a string suitable for metadata and where filters
+---
+---
+
+### Requirement: Feedback 接口参数格式对齐
+
+Python 服务的两个 feedback 接口 SHALL 接收 JSON Body 格式的请求参数，与 Go 侧 `PythonAIClient.submitFeedback()` 的发送方式保持一致。
+
+#### Scenario: Go 侧调用诊疗反馈接口
+- **WHEN** Go 服务通过 `POST /v1/clinic/feedback` 发送 `Content-Type: application/json` 的请求，Body 为 `{"answer_id": "clinic_xxx", "feedback": 1}`
+- **THEN** Python 服务 SHALL 正确解析 JSON Body 中的 `answer_id` 和 `feedback` 字段
+- **AND** Python 服务 SHALL 正常执行反馈逻辑（频率限制检查、质量分更新）
+- **AND** Python 服务 SHALL 返回 `{"code": 0, "message": "反馈成功", "data": {"answer_id": "...", "feedback": 1}}`
+
+#### Scenario: Go 侧调用小贴士反馈接口
+- **WHEN** Go 服务通过 `POST /v1/tip/feedback` 发送 `Content-Type: application/json` 的请求，Body 为 `{"answer_id": "tip_xxx", "feedback": -1}`
+- **THEN** Python 服务 SHALL 正确解析 JSON Body 中的 `answer_id` 和 `feedback` 字段
+- **AND** Python 服务 SHALL 正常执行反馈逻辑（频率限制检查、质量分更新）
+- **AND** Python 服务 SHALL 返回 `{"code": 0, "message": "反馈成功", "data": {"answer_id": "...", "feedback": -1}}`
+
+### Requirement: Feedback 参数校验
+
+Feedback 接口的 `feedback` 字段 SHALL 只能为 `1`（👍）或 `-1`（👎），不合法的值 SHALL 在请求解析阶段被拒绝。
+
+#### Scenario: feedback 值不合法
+- **WHEN** 调用 feedback 接口时传入 `feedback: 2` 或其他非 1/-1 的值
+- **THEN** Python 服务 SHALL 返回 422 状态码（参数校验失败）
+- **AND** 不执行任何后续的反馈逻辑（频率限制、质量分更新等）
+
+### Requirement: 共享 Pydantic 模型
+
+`FeedbackRequest` 数据模型 SHALL 定义在 `app/shared/schemas/` 共享目录下，clinic 和 tip 两个模块 SHALL 复用同一个模型。
+
+#### Scenario: 共享模型复用
+- **WHEN** `clinic_feedback()` 和 `tip_feedback()` 接收请求参数
+- **THEN** 两个函数 SHALL 使用同一个 `FeedbackRequest` Pydantic 模型
+- **AND** 该模型 SHALL 可从 `app.shared.schemas.feedback` 模块导入
+---
+---
+
+### Requirement: 解包 GoFrame 标准响应的 data 载荷
+
+Python 调用兄弟仓（GoFrame）HTTP API 时，SHALL 将响应体视为 `{ "code", "message", "data": <payload> }` 形态，业务字段 MUST 从 `data` 载荷读取，不得把响应根对象误当作业务 `data`。
+
+#### Scenario: 标准包装下读取 list
+- **WHEN** 兄弟仓返回 `{ "code": 0, "message": "", "data": { "list": [ ... ] } }`
+- **THEN** 客户端 SHALL 得到非空业务列表（当 `data.list` 非空时）
+- **AND** SHALL NOT 因在根对象上查找 `list` 而得到空列表
+
+#### Scenario: 事件字典接口
+- **WHEN** 调用 `get_event_dictionary()` 且接口按标准包装返回含事件的 `data.list`
+- **THEN** 返回的 Python 列表长度 SHALL 等于 `data.list` 中的元素数量
+- **AND** 元素 SHALL 继续做既有 camelCase → snake_case 字段映射（`id`→`event_id` 等）
+
+#### Scenario: 历史列表与筛选接口
+- **WHEN** 调用 `get_history_events()` 或 `get_filtered_history_events()` 且响应为标准包装且 `data.list` 有数据
+- **THEN** 返回列表 SHALL 来自 `data.list`，而非根级 `list`
+
+#### Scenario: 宝宝画像接口
+- **WHEN** 调用 `get_baby_profile(device_no)` 且 HTTP 200，响应为 `{ "code": 0, "data": { "babyName", "birthday", "sex", ... } }`
+- **THEN** 返回值 SHALL 为 `data` 对象（业务字段字典），SHALL NOT 把含 `code`/`message` 的根对象整段返回给调用方
+
+#### Scenario: data 缺失时的安全回退
+- **WHEN** 响应 JSON 根对象没有 `data` 键
+- **THEN** 解包逻辑 MAY 将根对象视为载荷（兼容非标准响应）
+- **AND** 列表提取在找不到 `list` 时 SHALL 返回空列表而非抛出与解包无关的异常
+---
+---
+
+### Requirement: Python HTTP 客户端接口路径对齐 Go 服务
+
+Python 服务的 `HttpClient` 类 SHALL 将所有兄弟仓 API 调用路径对齐到 go_ai_talk 服务实际存在的接口路径。
+
+#### Scenario: 调用事件字典接口
+- **WHEN** Python 调用 `get_event_dictionary()`
+- **THEN** 请求路径 SHALL 为 `GET /device/history/api/event/options`
+- **AND** 响应解析 SHALL 从 `data["list"]` 提取事件列表
+- **AND** 每个事件字段 SHALL 做 camelCase → snake_case 转换（`id`→`event_id`、`name`→`event_name`、`parentId`→`parent_id`）
+
+#### Scenario: 调用全量历史接口
+- **WHEN** Python 调用 `get_history_events(device_no, start_time, end_time, limit)`
+- **THEN** 请求路径 SHALL 为 `GET /device/history/api/list`
+- **AND** 参数 SHALL 以 query 方式传递（`deviceNo`、`startTime`、`endTime`、`limit`）
+- **AND** 响应解析 SHALL 从 `data["list"]` 提取历史列表
+
+#### Scenario: 调用筛选历史接口（Go filter 接口就绪时）
+- **WHEN** Python 调用 `get_filtered_history_events(device_no, event_ids, start_time, end_time, limit)` 且 Go filter 接口可用
+- **THEN** 请求路径 SHALL 为 `GET /device/history/api/filter`
+- **AND** `event_ids` SHALL 以逗号分隔字符串作为 query 参数 `eventIds` 传递
+- **AND** 响应解析 SHALL 从 `data["list"]` 提取历史列表
+
+#### Scenario: 调用筛选历史接口（Go filter 接口未就绪时降级）
+- **WHEN** Python 调用 `get_filtered_history_events()` 且 filter 接口返回 404 或错误
+- **THEN** Python SHALL 自动降级为调用 `get_history_events()` 拉取全量数据
+- **AND** 在本地按 `event_ids` 和时间范围过滤数据后返回
+
+#### Scenario: 调用宝宝画像接口
+- **WHEN** Python 调用 `get_baby_profile(device_no)`
+- **THEN** 请求路径 SHALL 为 `GET /device/history/api/birthday`
+- **AND** `device_no` SHALL 以 query 参数 `deviceNo` 传递（非 path）
+- **AND** 404 时 SHALL 返回 `None`，其他错误 SHALL 抛出异常
+
+### Requirement: Go 侧新增历史筛选接口
+
+Go 的 history-service SHALL 提供 `GET /device/history/api/filter` 接口，支持按多事件ID和时间范围筛选历史记录。
+
+#### Scenario: 按多事件ID和时间范围筛选
+- **WHEN** 收到请求 `GET /device/history/api/filter?deviceNo=d1&eventIds=1,2,3&startTime=1000&endTime=2000&limit=50`
+- **THEN** 返回该设备在时间范围内、事件ID为 1/2/3 的历史记录
+- **AND** 返回结果 SHALL 按 `startTime` 倒序排列
+- **AND** 返回条数 SHALL 不超过 `limit`（默认 100）
+
+#### Scenario: 不传 eventIds 时返回所有事件类型
+- **WHEN** 请求中 `eventIds` 为空或未提供
+- **THEN**  SHALL 不限制事件类型，返回该设备时间范围内所有历史记录
+
+#### Scenario: 不传时间参数时不限制时间
+- **WHEN** 请求中 `startTime` 或 `endTime` 未提供
+- **THEN**  SHALL 跳过对应时间条件，不限制时间范围
+
+### Requirement: Go 侧扩展全量历史接口支持时间范围
+
+Go 的 `GET /device/history/api/list` 接口 SHALL 扩展支持 `startTime`、`endTime`、`limit` 可选 query 参数。
+
+#### Scenario: 传时间范围时按时间过滤
+- **WHEN** 请求同时带有 `startTime` 和 `endTime`
+- **THEN** 返回结果 SHALL 限制在该时间范围内
+
+#### Scenario: 传 limit 时限制返回条数
+- **WHEN** 请求带有 `limit` 参数
+- **THEN** 返回条数 SHALL 不超过 `limit`（优先级高于 pageSize）
+
+#### Scenario: 不传新参数时保持原有分页行为
+- **WHEN** 请求仅带 `page` 和 `pageSize`（原有调用方式）
+- **THEN** 行为 SHALL 与扩展前完全一致（向后兼容）
+---
+
+### Requirement: get_filtered_history_events 透传 ignoreTimeRange
+
+`HttpClient.get_filtered_history_events` SHALL 增加可选参数 `ignore_time_range`（默认 false / 未传视为 false）。当该参数为真时，请求 MUST 在 query 中包含 `ignoreTimeRange=true`；为假或未传时 MUST NOT 写入该 query 键。路径仍为 `GET /device/history/api/filter`；`deviceNo`、`eventIds`、`startTime`、`endTime`、`limit`、`remark` 的既有序列化规则 MUST 保持不变。
+
+#### Scenario: 为真时写入 query
+
+- **WHEN** 调用 `get_filtered_history_events(..., ignore_time_range=True)`，且同时传入非空 `start_time`/`end_time`
+- **THEN** 发出的 HTTP 请求 MUST 包含 query `ignoreTimeRange=true`
+- **AND** MUST 仍可包含 `startTime`/`endTime`（由 Go 侧按开关忽略）
+
+#### Scenario: 默认不传该 query
+
+- **WHEN** 调用 `get_filtered_history_events` 且未传 `ignore_time_range` 或为 false
+- **THEN** 请求 query MUST NOT 包含 `ignoreTimeRange`
+- **AND** 时间与其它筛选参数行为 MUST 与本变更前一致
+---
+
+### Requirement: Intent 请求接受 snake_case device_no
+
+`IntentRequest` SHALL 接受 JSON 字段名 `device_no`（snake_case）作为设备编号入参。若保留 camelCase 过渡别名，MUST 同时接受 `deviceNo`，且 MUST NOT 在仅发送 `device_no` 时返回 422。
+
+#### Scenario: Go snake body 通过 Intent 校验
+
+- **WHEN** 调用方 POST 意图分析接口，body 含 `"device_no": "<非空>"` 及合法的 `text`、`model`
+- **THEN** Pydantic SHALL 成功解析为 `IntentRequest`，且 `device_no` 属性等于该值
+- **AND** SHALL NOT 因缺少 `deviceNo` 而返回 422
+
+#### Scenario: 过渡双收 camel deviceNo（若启用）
+
+- **WHEN** 调用方 POST 意图分析接口，body 使用 `"deviceNo"` 而非 `device_no`
+- **THEN** 系统 SHALL 仍能成功解析（过渡兼容）或按实现选择仅 snake；若选择仅 snake，本场景不适用但前一场景 MUST 成立
+
+### Requirement: Clinic 请求接受 snake_case device_no
+
+`ClinicRequest` SHALL 接受 JSON 字段名 `device_no`。MUST NOT 因只认 `deviceNo` alias 而拒绝 Go snake body。
+
+#### Scenario: Go snake body 通过 Clinic 校验
+
+- **WHEN** 调用方 POST 诊疗接口，body 含 `"device_no": "<非空>"` 及合法的 `question`、`model`
+- **THEN** Pydantic SHALL 成功解析为 `ClinicRequest`
+- **AND** SHALL NOT 因缺少 `deviceNo` 而返回 422
+
+### Requirement: Tip 请求接受 snake_case 设备与上下文字段
+
+`TipRequest` SHALL 接受 JSON 字段名 `device_no`、`baby_age_months`、`current_time`（均为 snake_case）。MUST NOT 因只认 `deviceNo` / `babyAgeMonths` / `currentTime` 而拒绝 Go `PythonAIClient.TipStream` 的现有序列化 body。
+
+#### Scenario: Go TipStreamRequest snake body 通过校验
+
+- **WHEN** 调用方 POST tip stream 接口，body 含 `device_no`、`baby_age_months`、`current_time`（及合法的 `event_id`、`event_name`、`model`）
+- **THEN** Pydantic SHALL 成功解析为 `TipRequest`
+- **AND** SHALL NOT 因缺少 camelCase 别名键而返回 422
+
+### Requirement: 禁止以改 Go 客户端为 camel 作为修复手段
+
+修复本能力时，实现 MUST 修改 Python 入站模型（或等价服务端校验），MUST NOT 将 `go_ai_talk` 的 `PythonAIClient` JSON 标签改为 camelCase 以绕过校验。
+
+#### Scenario: 内部契约保持 snake
+
+- **WHEN** 评审本变更的实现 diff
+- **THEN** Go `PythonAIClient` 请求体字段标签 SHALL 仍为 snake_case（如 `device_no`）
+- **AND** Python 侧 SHALL 已能接受上述 snake 键
+---
+---
+
+### Requirement: device_no 双收且无无效 Field 警告
+
+`IntentRequest`、`ClinicRequest`、`TipRequest`（及同文件同类字段）SHALL 以 Pydantic 认可的方式声明 `validation_alias`（例如 `Annotated[..., Field(validation_alias=AliasChoices(...))]`），使 `device_no` 与 `deviceNo` 均可入站，且应用导入/OpenAPI 生成时 SHALL NOT 对该字段发出「validation_alias has no effect」类警告（或等价无效元数据警告）。
+
+#### Scenario: snake_case 入站成功
+- **WHEN** JSON 使用 `"device_no": "..."` 且其他必填字段合法
+- **THEN** 请求模型校验 SHALL 成功，属性 `device_no` 有值
+
+#### Scenario: camelCase 入站成功
+- **WHEN** JSON 使用 `"deviceNo": "..."` 且其他必填字段合法
+- **THEN** 请求模型校验 SHALL 成功，属性 `device_no` 有值
+
+#### Scenario: 导入模型不触发无效 alias 警告
+- **WHEN** 导入上述请求模型并触发生成 model schema
+- **THEN** 日志/stderr SHALL NOT 出现针对该 `device_no` 字段的 `UnsupportedFieldAttributeWarning`（validation_alias）
+---
+---
+
+### Requirement: device_no 使用字段级 Annotated 携带 validation_alias
+
+`IntentRequest`、`ClinicRequest`、`TipRequest` 的 `device_no` SHALL 使用字段内联形式：
+
+`Annotated[str, Field(validation_alias=AliasChoices("device_no", "deviceNo"), ...)]`
+
+SHALL NOT 使用模块级可复用 Annotated 类型别名；SHALL NOT 仅用 `device_no: str = Field(..., validation_alias=...)` 作为唯一声明方式（该写法在生产 schema 路径会触发无效警告）。
+
+#### Scenario: 导入与校验无 UnsupportedFieldAttributeWarning
+- **WHEN** 导入上述模型并对合法 payload 执行 `model_validate`（含生成/访问模型字段 schema 的路径）
+- **THEN** SHALL NOT 出现针对 `validation_alias` / `AliasChoices(['device_no','deviceNo'])` 的 `UnsupportedFieldAttributeWarning`
+
+#### Scenario: snake_case 入站成功
+- **WHEN** JSON 使用键 `device_no` 且其他必填合法
+- **THEN** 校验 SHALL 成功且 `device_no` 有值
+
+#### Scenario: camelCase 入站成功
+- **WHEN** JSON 使用键 `deviceNo` 且其他必填合法
+- **THEN** 校验 SHALL 成功且映射到 `device_no`
+---
+---
+
+### Requirement: device_no alias 声明在模型字段上
+
+`IntentRequest`、`ClinicRequest`、`TipRequest` 的 `device_no` SHALL 在模型字段上直接使用 `Field(validation_alias=AliasChoices("device_no", "deviceNo"))` 或字段内联 `Annotated`（非共享类型别名），不得通过可复用 Annotated 类型别名携带 `validation_alias`。
+
+#### Scenario: 导入/生成 schema 无无效 alias 警告
+- **WHEN** 导入上述请求模型并生成 JSON schema
+- **THEN** SHALL NOT 出现针对 device_no 的 `UnsupportedFieldAttributeWarning`（validation_alias has no effect）
+
+#### Scenario: snake 与 camel 仍可入站
+- **WHEN** JSON 使用 `device_no` 或 `deviceNo` 且其他必填合法
+- **THEN** 模型校验 SHALL 成功
+---
+---
+
+### Requirement: Shared English protocol constants
+
+系统 SHALL 在 `app/shared/constants.py` 中以英文定义意图与澄清相关协议枚举值，且该文件 MUST NOT 包含中文 label 或展示文案。
+
+#### Scenario: Constants module defines IntentAction
+
+- **WHEN** 开发者查看 `app/shared/constants.py`
+- **THEN** 文件中 SHALL 包含喂养/意图对外动作枚举（至少包括 `start`、`end`、`one`、`reply`、`multi` 及契约已有的其它 IntentAction 值）
+- **AND** 文件中 MUST NOT 出现用于协议值的中文「开始」「结束」「记录」
+
+#### Scenario: Code references constants instead of literals for protocol fields
+
+- **WHEN** 业务代码设置或比较 `IntentResponse.action`、`target_type`、`match_source`、向量 `source`、或 `confirm_type` 等协议枚举
+- **THEN** 实现 SHALL 使用 `app.shared.constants` 中的定义，而非散落的魔法字符串（测试夹具与 LLM prompt 模板中的示例 JSON 可除外，但出站组装路径 MUST 使用常量）
+
+### Requirement: IntentResponse action field means intent action only
+
+系统 SHALL 保证对外响应字段 `action` 仅表示意图动作（IntentAction），澄清会话状态 MUST 通过 `need_confirm` 与 `confirm_type` 表达，不得用 `disambiguate` 占用 `action`。
+
+#### Scenario: Pending clarification response keeps feeding action
+
+- **WHEN** 系统因父事件消歧或叶子确认返回 pending 澄清响应
+- **THEN** `need_confirm` SHALL 为 `true`
+- **AND** `confirm_type` SHALL 为 `parent_disambiguation` 或 `leaf_confirm`
+- **AND** 顶层 `action` SHALL 等于该 pending 保存的喂养动作（如 `start`/`end`/`one`），MUST NOT 为 `disambiguate`
+
+#### Scenario: Resolve operations do not become IntentResponse.action
+
+- **WHEN** 澄清解析产生内部操作（如 confirm、select、correct、reject、ask_again、new_intent）
+- **THEN** 这些值 MUST NOT 作为成功落叶子时的 `IntentResponse.action`
+- **AND** 成功落到叶子时 `IntentResponse.action` SHALL 为 pending 中保存的 IntentAction
+---
+---

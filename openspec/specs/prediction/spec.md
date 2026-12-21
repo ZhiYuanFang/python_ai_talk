@@ -1,0 +1,372 @@
+# prediction
+
+## Purpose
+
+预测问答、算法兜底、预测维度合并与 python-prediction 服务骨架的行为规格。 Predict next/active channels and related deploy scaffolding.
+
+<!-- migrated-from: intent-predict-algo-fallback, intent-predict-qa, predict-ask-aspect, predict-go-before-interval -->
+
+## Requirements
+
+### Requirement: Predict cold path SHALL use fixed seven-day history for local algorithm
+
+When the predict speak path cannot answer from Go active-eta or imminent anchors, for a non-appointment event the system SHALL load approximately the last seven Shanghai calendar days of history (aligned with Flutter prediction range) and run a local prediction tool whose outputs MAY include median interval, nextAt, expected duration, and expected amount. The algorithm window MUST NOT be driven by the user utterance TIME resolution. User TIME MUST NOT change the seven-day.
+
+#### Scenario: Algorithm ignores utterance day words
+
+- **WHEN** 用户问「这两天大概隔多久喂一次」且进入算法兜底且事件非预约
+- **THEN** 系统 SHALL 以近 7 日史为算法输入
+- **AND** MUST NOT 仅用「这两天」物化窗作为算法拉史上界
+
+### Requirement: Predict cold path SHALL inject context history only when utterance needs it
+
+On the cold path, the system MUST NOT always fetch context history for the LLM. When the utterance is a pure next-when / remain-style question without day-word, near-term, or pattern/comparative cues, the answering LLM MUST receive the original utterance and tool/appointment JSON only (compact history omitted). When the utterance includes such cues (day words, 最近/这两天, 隔多久/规律/比上次, or equivalent), the system SHALL resolve a context time window using the same TIME methods as.
+
+#### Scenario: Pure next-when skips context history
+
+- **WHEN** 用户问「下一次配方奶是什么时候」类且进入算法兜底且工具样本足够
+- **THEN** 系统 MUST NOT 仅为该问再拉语境史注入 LLM
+- **AND** SHALL 以原话 + 工具 JSON 调用 LLM（或等价终答）
+- **AND** 算法轨仍 MUST 使用固定近 7 日（非预约）
+
+#### Scenario: Context window feeds LLM not algorithm
+
+- **WHEN** 用户原话含可解析相对时间或规律/近况线索且进入预测兜底
+- **THEN** 系统 SHALL 用与查史相同的 TIME 路径得到语境窗并拉史
+- **AND** SHALL 以共享紧凑史拼法注入 LLM 提示
+- **AND** 算法轨仍 MUST 使用固定近 7 日（非预约）
+
+### Requirement: Context history for LLM SHALL be scoped to spoken events only
+
+When context history is injected for predict cold-path LLM, the fetched records MUST be limited to the spoken/matched catalog event(s): a leaf event uses only that eventId; a parent event uses only descendant leaves of that parent. The system MUST NOT expand to all sibling leaves under the catalog root solely because the algorithm rail uses root-scoped history. Device-wide unfiltered history in the time window MUST NOT be injected.
+
+#### Scenario: Formula leaf does not pull sibling feeding leaves
+
+- **WHEN** 用户问配方奶且语境史闸门命中、命中事件为配方奶叶
+- **THEN** 注入 LLM 的紧凑史 MUST 仅含该事件（配方奶）记录
+- **AND** MUST NOT 因同属喂养根而附带母乳/辅食等兄弟叶记录
+
+### Requirement: Cold-path final answer SHALL be LLM grounded on tools and optional history
+
+When algorithm or appointment outputs are sufficient, the cold-path user-facing answer MUST be produced by an LLM call that receives the original utterance, the tool/appointment JSON, and compact context history only when the context-history gate above requires it. The system prompt MUST require Chinese reasoning and MUST forbid inventing numeric predictions not present in the injected tool or (when present) history evidence. On intent SSE paths the LLM call MUST use.
+
+#### Scenario: Grounded interval answer
+
+- **WHEN** 工具给出合法 interval/nextAt 且样本足够
+- **THEN** 终答 MUST 经 LLM 结合原话与注入块生成
+- **AND** MUST NOT 在无工具/史证据时编造具体间隔分钟数
+
+### Requirement: Insufficient samples or missing appointment MUST degrade without inventing
+
+For non-appointment events, when the local tool lacks sufficient samples (aligned with Flutter minimum sample rules), the system MUST return a Chinese message that data is too little to predict and MUST NOT call the answering LLM solely to invent numbers. For appointment roots, when nextAt is missing or unusable, the system MUST return a clear no-appointment-time style message and MUST NOT fabricate nextAt via interval algorithm.
+
+#### Scenario: Too few samples
+
+- **WHEN** 近 7 日有效间隔样本不足算法门槛
+- **THEN** 系统 MUST 直接表达数据量太少无法预测
+- **AND** MUST NOT 为此编造间隔或 nextAt
+
+#### Scenario: Appointment without nextAt
+
+- **WHEN** 命中事件 `isAppointment=true` 且约定 nextAt 无效（如 0）
+- **THEN** 系统 MUST 明确无下次约定类语义
+- **AND** MUST NOT 用喂养间隔算法冒充预约时间
+
+### Requirement: Appointment events SHALL bypass interval algorithm by event field
+
+is_appointment` = 1), the cold path MUST obtain nextAt from the device appointment-next API with that **same eventId** (twin internal GET aligned with App appointment/next) and MUST NOT compute nextAt from seven-day interval medians. The system MUST NOT treat a non-appointment event as appointment merely because its catalog root or a sibling under the same root is marked appointment.
+
+#### Scenario: Vaccine next time uses appointment nextAt
+
+- **WHEN** 用户询问预约类事件下次时间且该事件 `isAppointment=true`
+- **THEN** 系统 SHALL 使用 appointment nextAt（eventId=该事件）作为工具侧锚点
+- **AND** MUST NOT 仅用近 7 日历史间隔推算该预约 nextAt
+
+#### Scenario: Non-appointment leaf under shared root uses interval path
+
+- **WHEN** 用户询问日常事件（如配方奶）且该事件 `isAppointment=false`，即使同根下另有预约叶
+- **THEN** 系统 MUST NOT 走预约约定降级文案
+- **AND** SHALL 按非预约冷路径（Go miss 后近 7 日算法 ± LLM）处理
+
+### Requirement: Algorithm snapshot SHALL use Redis with TTL and CUD invalidation
+
+The system SHALL cache per-device local algorithm (and appointment) tool snapshots in Redis with TTL of 10 minutes. On successful create/update/delete (and history-mutating end) persistence for that device, the system MUST delete the device snapshot key. Snapshot hits MUST skip re-fetching seven-day history for recomputation and MUST skip re-running the interval tool, but MUST NOT skip the answering LLM when a cold-path LLM answer is required. The snapshot MUST NOT be.
+
+#### Scenario: Repeat predict reuses snapshot
+
+- **WHEN** 同一 device 在 TTL 内连续进入算法兜底且无 CUD 落库
+- **THEN** 系统 SHALL 可复用 Redis 快照中的工具数字
+- **AND** MUST NOT 仅为重复问题再次拉取近 7 日并重算间隔
+
+#### Scenario: CUD clears snapshot
+
+- **WHEN** 该 device 意图 create/update/delete（或改史 end）落库成功
+- **THEN** 系统 MUST 删除该 device 的预测算法 Redis 快照
+---
+
+### Requirement: Predict dimensions SHALL be resolved via TYPE LLM or type-cue flywheel
+
+Classification of `predict` / `predict_channel` / `time_answer` SHALL be produced by the TYPE keyword flywheel hit or the TYPE small LLM (including `need_confirm` and `keywords` per existing TYPE flywheel rules). The system MUST NOT use local keyword/regex tables as the primary authority to map utterances to `predict_channel` or `time_answer`, or to force「多久」into `history` when the adopted TYPE result is `predict`. 预测维 MUST 由类型飞轮或 TYPE LLM 判定； MUST NOT 以本地词表作为.
+
+#### Scenario: Flywheel hit skips TYPE LLM
+
+- **WHEN** 段原文命中 `feeding_type_cues` 且 payload 含合法 predict 与两维
+- **THEN** 系统 MUST 采用该 payload，且 MUST NOT 仅为判定这两维再跑 TYPE LLM
+
+#### Scenario: Cold path LLM emits both dimensions
+
+- **WHEN** 类型飞轮未命中且走 TYPE LLM
+- **THEN** 模型输出 MUST 可携带 `predict_channel` 与 `time_answer`；采用 `predict` 后写入飞轮的 keywords 载荷 MUST 含这两维
+
+### Requirement: speak_predict SHALL answer from Go predict stores by channel
+
+When `target_type` is `predict` (or read with `read_source=predict`), the intent graph SHALL route to a predict speak path (not `speak_history` as primary). For `predict_channel=active` the service MUST load active ETAs via the existing voice internal active-eta GET and match the spoken event. For `predict_channel=next` the service MUST load imminent pending via voice internal GET `GET /voice/internal/api/predict/imminent/pending?deviceNo=` (twin Go) and match by event id.
+
+#### Scenario: Active remain before deadline
+
+- **WHEN** `predict_channel=active`、`time_answer=remain`、匹配到 `expectEndAt` 且当前时间未晚于该锚点
+- **THEN** 对用户文案 MUST 表达剩余时长语义（相对时间）
+
+#### Scenario: Remain overdue copy
+
+- **WHEN** `time_answer=remain` 且当前时间严格晚于所用锚点（`expectEndAt` 或 `nextAt`）且走 Go 模板路径
+- **THEN** 文案 MUST 含「已经过了预计时间」
+
+#### Scenario: Clock answer
+
+- **WHEN** `time_answer=clock` 且 Go 锚点有效
+- **THEN** 文案 MUST 含「预计约」与墙钟时刻语义（HH:mm）
+
+#### Scenario: Go miss enters algorithm fallback
+
+- **WHEN** 对应 channel 的 GET 失败或无匹配项且事件非仅依赖预约约定失败
+- **THEN** 系统 MUST 进入本地算法（及语境史 + LLM）兜底路径
+- **AND** MUST NOT 仅因缺失 Go 预测数据而输出「上一次」加「用时」类查史完成句
+- **AND** MUST NOT 在仍可跑算法兜底时仅以「暂时估不准」结束（样本不足等算法降级除外）
+
+### Requirement: 预测问答收归 read 轨
+
+预测类问答（进行中 ETA、下次 imminent）MUST 在顶层意图轨为 `read` 时，经 R 内 `source=predict` 处理。系统 MUST NOT 再将 `predict` 作为与 create/read 平级的顶层 `target_type`。`predict_channel`（active|next）与 `time_answer`（clock|remain）MUST 仍分维存储，仅在 source=predict 时有效。
+
+#### Scenario: 还有多久醒来
+- **WHEN** 用户说「大概还有多久醒来」且判为 read + source=predict
+- **THEN** predict_channel SHALL 为 active，time_answer SHALL 为 remain
+- **AND** 系统 MUST NOT 以顶层 history/predict 枚举互抢主轨
+
+### Requirement: 预测两维经独立飞轮解析
+
+当目标为 read 且 read_source=predict（或遗留顶层 predict）时，系统 SHALL 通过独立预测维解析（整段飞轮优先，其次预测维小 LLM）得到 predict_channel 与 time_answer，MUST NOT 仅依赖 OP 轨分类 LLM 作为唯一来源。两维非法时 SHALL 需确认或降级，MUST NOT 静默进入半残预测播报。
+
+#### Scenario: 飞轮未命中则预测维 LLM
+- **WHEN** 用户说「还有多久醒来」且预测飞轮未命中
+- **THEN** 系统 SHALL 可调用预测维小 LLM 补齐 channel 与 time_answer
+- **AND** 成功采用后 SHALL 以整段原文回写预测飞轮
+
+#### Scenario: 禁止回落上一次用时
+- **WHEN** 预测播报失败或无匹配 ETA/imminent
+- **THEN** 系统 MUST NOT 念「上一次…用时」类查史话术作为预测答
+
+### Requirement: 下一次类问句进 R·predict
+
+当用户询问下一次/下次喂养或护理事件「是什么时候」或「还有多久」类预期时，系统 SHALL 判定为 read 且 read_source=predict（并补齐合法 predict_channel 与 time_answer），MUST NOT 落入查史 record 播报「上一次…」。
+
+#### Scenario: 下一次喂养是什么时候
+- **WHEN** 用户输入「下一次喂养是什么时候」且无强制覆盖的确认态
+- **THEN** 系统 SHALL 采用 read + read_source=predict
+- **AND** SHALL 走预测播报路径（如 next 通道）
+- **AND** MUST NOT 以查史点查模板回答「上一次喂养…」
+
+### Requirement: OP 提示须区分下次与上次
+
+OP 轨小 LLM 的系统约束 SHALL 明示：「下一次/下次…什么时候」归 predict；「上一次/上次/睡了多久了」归 record；禁止仅因「什么时候」判 record。
+
+#### Scenario: 提示词含下次示例
+- **WHEN** 系统组装 OP 轨 system 提示
+- **THEN** 提示中 SHALL 包含下一次类 → predict 的纠偏说明
+
+### Requirement: Amount and duration aspects SHALL skip the clock template
+
+When `read_source` is `predict` and `predict_aspect` is `amount` or `duration`, `speak_predict` MUST NOT answer with the Go active-eta or imminent clock/remain template, even if a matching `expectEndAt` or `nextAt` exists. Those turns MUST enter the existing cold path (local algorithm or appointment snapshot, then the predict fallback LLM). The fallback prompt MUST tell the model to answer the asked aspect and MUST NOT switch the answer to a clock time. When.
+
+#### Scenario: Formula amount does not speak next clock
+
+- **WHEN** 「这次配方奶要吃多少」已定为 `predict_aspect=amount`，且 imminent 里存在该事件的 `nextAt`
+- **THEN** 回答 MUST NOT 使用「预计约 HH:mm 开始」模板，MUST 进入冷路径并按用量回答
+
+#### Scenario: When-question still uses the hot path
+
+- **WHEN** `predict_aspect=when` 且 Go 锚点匹配成功
+- **THEN** 播报 MUST 仍用现有 clock/remain 模板，MUST NOT 改走用量或用时
+---
+
+### Requirement: Predict SHALL carry a separate ask aspect
+
+When `read_source` is `predict`, the intent result MUST include `predict_aspect` of `when`, `amount`, or `duration`, stored separately from `predict_channel` and `time_answer`. `time_answer` MUST be `clock` or `remain` only when `predict_aspect` is `when`. When `predict_aspect` is `amount` or `duration`, `time_answer` MUST be empty. `predict_channel` MUST still be `active` or `next`. Utterances about the last completed record (上次 / 上一次, including how much was eaten or how.
+
+#### Scenario: Upcoming formula amount
+
+- **WHEN** 用户说「这次配方奶要吃多少」且事件能对齐到配方奶
+- **THEN** `read_source` MUST 为 `predict`，`predict_channel` MUST 为 `next`，`predict_aspect` MUST 为 `amount`，`time_answer` MUST 为空
+
+#### Scenario: Upcoming duration
+
+- **WHEN** 用户问即将发生的这一次大概要持续多久（如「这次要睡多久」）且已判为预测
+- **THEN** `predict_aspect` MUST 为 `duration`，`time_answer` MUST 为空
+
+#### Scenario: When-question keeps clock or remain
+
+- **WHEN** 用户问下一次几点或还有多久，且已判为预测
+- **THEN** `predict_aspect` MUST 为 `when`，`time_answer` MUST 为 `clock` 或 `remain`
+
+#### Scenario: Last record stays history
+
+- **WHEN** 用户问「上次吃了多少」或「睡了多久」这类已发生记录
+- **THEN** `read_source` MUST 为 `record`，MUST NOT 写成预测用量或预测用时
+
+### Requirement: Unsure predict confirm SHALL follow the ask aspect
+
+When a predict turn sets `need_confirm` and does not execute, the confirm sentence MUST follow `predict_aspect`: amount asks whether the user wants the expected amount, duration asks whether the user wants how long it will last, `when`+`remain` asks how much longer, and `when`+`clock` asks about the clock time. The confirm sentence MUST NOT ask「大概还要多久」for an amount or duration aspect. A predict turn with an illegal or empty aspect MUST set `need_confirm` and MUST NOT.
+
+#### Scenario: Amount confirm
+
+- **WHEN** 预测轨 `predict_aspect=amount` 且 `need_confirm` 为真
+- **THEN** 确认句 MUST 体现「要多少」，MUST NOT 问「大概还要多久」
+
+#### Scenario: Duration confirm
+
+- **WHEN** 预测轨 `predict_aspect=duration` 且 `need_confirm` 为真
+- **THEN** 确认句 MUST 体现「大概要持续多久」，MUST NOT 问成距离开始还有多久
+
+### Requirement: Legacy predict cues without aspect SHALL read as when
+
+When a predict flywheel hit has no `predict_aspect`, the system MUST treat it as `when` and MUST keep the stored `predict_channel` and `time_answer`. New flywheel writes for a confident predict turn MUST store `predict_aspect` together with the channel and, when aspect is `when`, the time answer.
+
+没有 `predict_aspect` 的旧预测飞轮 MUST 按何时读取。
+
+#### Scenario: Old cue
+
+- **WHEN** 预测飞轮命中一条没有 `predict_aspect` 的载荷，且 channel 与 time_answer 合法
+- **THEN** 系统 MUST 按 `predict_aspect=when` 继续，MUST NOT 改判成用量或用时
+
+### Requirement: Algorithm snapshot SHALL keep both amount and duration
+
+When the local prediction tool has enough samples for expected amount and expected duration, the tool result MUST include both values. The speaker MUST use only the value selected by `predict_aspect`. If the selected value is missing, the reply MUST say that value cannot be estimated and MUST NOT substitute the other value or a last-record duration sentence.
+
+样本够时预计用量和预计用时 MUST 都留下。问哪一格就只念哪一个数。
+
+#### Scenario: Both metrics present
+
+- **WHEN** 冷路径样本同时够用量和用时，且本轮 `predict_aspect=amount`
+- **THEN** 工具结果 MUST 仍带预计用时，对外回答 MUST 依据预计用量，MUST NOT 改念用时
+
+#### Scenario: Asked metric missing
+
+- **WHEN** `predict_aspect=amount` 但预计用量不可用
+- **THEN** 回答 MUST 说明用量估不出，MUST NOT 改念预计用时或「上一次用时」
+---
+
+### Requirement: 预测先读 Go 的本轮格子
+
+当预测通道为 `next` 或 `active`，且不是预约事件时，系统 MUST 先请求 Go：`next` 使用 imminent/pending，`active` 使用 active-eta。系统 MUST 按事件 id 匹配条目，并只读取本轮格子对应的数：何时用 `nextAt` 或 `expectEndAt`，用时用预计时长，用量用预计用量。该格有有效数字时，系统 MUST 用这个数播报，且 MUST NOT 再拉取近 7 日历史。
+
+#### Scenario: 这次要睡多久命中预计时长
+
+- **WHEN** 用户说「这次要睡多久」，通道为 `next`，且 imminent 中睡眠条目带有预计时长
+- **THEN** 系统用该预计时长回答，且不调用近 7 日间隔算法
+
+#### Scenario: 何时仍用模板
+
+- **WHEN** 用户问下一次何时，且 Go 返回了 `nextAt` 或 `expectEndAt`
+- **THEN** 系统仍用现有时间点模板播报
+
+### Requirement: Go 这一格没有时走间隔算法
+
+Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的数时，系统 MUST 使用现有近 7 日间隔算法。系统 MUST NOT 用同一条上另一种数代替所问的格子。预约事件 MUST 仍走约定接口。
+
+#### Scenario: 没有预计时长
+
+- **WHEN** imminent 对上了睡眠，但该条目没有预计时长
+- **THEN** 系统改走近 7 日间隔算法
+
+#### Scenario: 还要多久不念总时长
+
+- **WHEN** 用户问「还要多久」且 Go 给出了结束时间
+- **THEN** 系统按剩余时间播报，不用预计总时长替换
+
+### Requirement: Go 命中不写入间隔快照
+
+使用 Go 返回的数完成本轮预测时，系统 MUST NOT 把该结果写入间隔算法快照。间隔快照 MUST 仍只在本地算法成功时写入。
+
+#### Scenario: 用 Go 时长回答
+
+- **WHEN** 本轮用时来自 Go 的预计时长
+- **THEN** 间隔算法快照不被这次结果覆盖
+---
+
+### Requirement: python-prediction 独立服务进程
+
+本仓 SHALL 提供独立微服务 `python-prediction`，其应用代码位于仓库根下 `prediction/` 包，入口可由 `uvicorn prediction.main:app` 启动。该服务 MUST NOT 与 `app/`（python-ai-talk）共享同一进程。
+
+#### Scenario: 独立入口存在
+- **WHEN** 运维或开发者检查仓库
+- **THEN** 存在 `prediction/main.py`（或等价）可启动的 FastAPI 应用
+- **AND** 现有 `app/main.py` 仍作为 python-ai-talk 入口保留
+
+### Requirement: 健康检查标识服务名
+
+`python-prediction` SHALL 提供 HTTP 健康检查接口，成功时返回 HTTP 200，且响应体中 MUST 包含标识本服务的字段（如 `"service": "python-prediction"`）。健康检查路径 MUST 与 Docker healthcheck 使用的路径一致（默认 `GET /v1/health`）。
+
+#### Scenario: 健康检查成功
+- **WHEN** 客户端请求 `GET /v1/health`（或 compose healthcheck 等价探测）
+- **THEN** 响应 HTTP 200
+- **AND** 响应表明服务为 `python-prediction` 且状态为健康
+
+### Requirement: 监听端口 8001
+
+`python-prediction` 容器内进程 SHALL 默认监听 `0.0.0.0:8001`。
+
+#### Scenario: 容器内端口
+- **WHEN** 服务以 Docker 默认命令启动
+- **THEN** 健康检查可在容器内 `http://127.0.0.1:8001/v1/health` 探测成功
+
+### Requirement: 骨架期不含预测模型业务 API
+
+本变更范围内，`python-prediction` MUST NOT 实现预测机器学习模型的训练或推理业务接口；模型能力留待后续变更。允许仅有健康检查与空壳路由结构。
+
+#### Scenario: 无模型推理契约
+- **WHEN** 本变更合并后检查对外 API
+- **THEN** 不存在已承诺的预测推理业务路径作为本变更交付物
+- **AND** 健康检查仍可用
+
+### Requirement: Predict next channel SHALL match by eventId and MAY reverse-match parentEventName
+
+When `predict_channel=next`, the service MUST load imminent pending from Go and match the spoken event primarily by `eventId` (including catalog leaf/root resolution as today). When no `eventId` match exists, and the spoken/catalog root event has a non-empty authoritative `name`, the service MUST attempt to match pending items whose optional `parentEventName` equals that name after trim. The service MUST accept items that omit `parentEventName` (legacy). The service MUST.
+
+#### Scenario: Child pending matched by eventId without leafTitle
+
+- **WHEN** pending 项为子 eventId、含 title、可选 parentEventName、无 expectLeafTitle，且用户所指事件 id 与该子 eventId 对齐
+- **THEN** 服务 MUST 能按子 eventId 匹配并播报，MUST NOT 因缺 leafTitle 失败
+
+#### Scenario: Root name reverse-matches child pending via parentEventName
+
+- **WHEN** 用户话语解析到根事件（或根权威名），pending 中无该根 eventId 项，但存在子项且其 `parentEventName` 与根权威名 trim 后相等
+- **THEN** 服务 MUST 命中该子项（多条时按既有 nextAt 择优）并播报，MUST NOT 因仅有子 eventId 而判未命中
+
+#### Scenario: Legacy root item without parentEventName
+
+- **WHEN** pending 项无 parentEventName（旧客户端）
+- **THEN** 服务 MUST 仍按 eventId 匹配，行为与今日根级兼容
+
+### Requirement: Predict active channel SHALL tolerate missing expectEndAt and MUST NOT use parentEventName
+
+When `predict_channel=active`, the service MUST load active-eta from Go and match by event identity as today (leaf/root/`eventId`). The service MUST NOT use `parentEventName` on active-eta (Go does not project it). When `expectEndAt` is omitted, null, or non-positive (including `0`), the service MUST still treat a otherwise-matched item as in-progress for speak purposes and MUST NOT invent an end clock time. active 通道 MUST 容忍无结束时间且 MUST NOT 编造结束钟点；MUST NOT 读 parentEventName。
+
+#### Scenario: Active without end
+
+- **WHEN** active-eta 项已按事件身份命中，且有 start、无正 expectEndAt（省略/null/0）
+- **THEN** 服务 MUST 可播进行中语义，MUST NOT 输出具体预计结束时刻
+
+#### Scenario: Legacy positive end still speaks end
+
+- **WHEN** active-eta 项已命中且含正 expectEndAt
+- **THEN** 服务 MUST 按既有 clock/remain 模板播报预计结束相关语义

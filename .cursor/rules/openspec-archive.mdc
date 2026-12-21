@@ -1,28 +1,26 @@
 ---
-description: OpenSpec 收版必须按版本合并基线并默认删除 changes（archive vX.Y.Z）
+description: OpenSpec 归档必须合并进域规格后删除 change（禁止版本巨石与 dated archive）
 alwaysApply: true
 ---
 
-# OpenSpec 收版约定（强制）
+# OpenSpec 归档约定（强制）
 
-当用户说 **`archive vX.Y.Z`**、**`/opsx-archive vX.Y.Z`**、**收版到 vX.Y.Z** 或同类意图时：
+当用户说 **`archive`**、**`/opsx-archive`**、**收版** 或要求归档某个 change 时：
 
-1. **读取** `openspec/project.md` 与当前基线 `openspec/specs/v*.md`（以 project.md 写明的版本为准）。
-2. **执行**（默认删除 changes）：
-
-   ```bash
-   python scripts/sync_specs_to_version.py vX.Y.Z --remove-changes
-   ```
-
-3. **更新** `openspec/project.md`「基线参考约定」中的版本号为新版本；同步 `AGENTS.md` 与 `.cursor/skills/openspec/SKILL.md` 中的基线路径。
-4. 摘要说明：**Changes removed: yes (N)** 或用户要求保留时的 **no**。
+1. **读取** `openspec/project.md` 与相关 `openspec/specs/<domain>/spec.md`。
+2. **合并** change delta 进对应域主规格（若实现阶段已写妥主规格，可用 `--skip-specs` / 跳过合并）。
+3. **删除** `openspec/changes/<change-id>/`；若 CLI 曾写入 `openspec/changes/archive/YYYY-MM-DD-<id>/`，一并删除。
+4. 摘要说明：change 已删除、规格已同步或 skip。
 
 ## 禁止
 
-- 禁止把 change 挪到 `openspec/changes/archive/YYYY-MM-DD-<name>/`（除非用户显式要求保留 change 目录）。
-- 禁止把权威基线写成 `openspec/specs/<capability>/spec.md` 树；权威产物是 **`openspec/specs/vX.Y.Z.md`**。
-- 禁止在用户已给出版本号时再要求「选单个 change 再 mv 归档」。
+- **禁止** 维护或再生成 `openspec/specs/vX.Y.Z.md` 版本巨石基线。
+- **禁止** 使用 `scripts/sync_specs_to_version.py`（已删除）。
+- **禁止** 把 change 挪到 `openspec/changes/archive/YYYY-MM-DD-*` 作为默认成功路径（除非用户显式要求保留 archive 历史）。
+- **禁止** 在用户已给出 change-id 时再要求「按版本号整批收版到 v*.md」。
 
-## 预警
+## 正确路径
 
-可用 `openspec list --json` 警告 in-progress change，**默认不阻塞**整批收版。
+- 真相：`openspec/specs/<domain>/spec.md`
+- 变更：`openspec/changes/<id>/specs/<domain>/spec.md`
+- 归档：merge（或 skip-specs）→ **delete** change
