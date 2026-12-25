@@ -1,24 +1,31 @@
 # python-prediction 轻量镜像
-# 业务说明：仅承载健康检查骨架；禁止安装 torch / chromadb / sentence-transformers，
-# 以免 stub 镜像继承 talk 的体积。模型运行时由后续变更再引入。
+# 业务说明：健康检查 + 按宝宝 sklearn 在线学习/推理。禁止安装 torch / chromadb / sentence-transformers。
 
 FROM python:3.12-slim
 
 WORKDIR /app
 
-# wget 供 Docker HEALTHCHECK 探活；ca-certificates 供后续 HTTPS 调用预留
+# wget 供 Docker HEALTHCHECK 探活；ca-certificates 供 HTTPS 调用预留
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     wget \
     && rm -rf /var/lib/apt/lists/*
 
-# 仅安装 Web 骨架依赖（与 talk 解耦，不读根 pyproject 的完整依赖树）
+# 仅安装 Web + 轻量数值依赖（与 talk 解耦，不读根 pyproject 的完整依赖树）
 RUN pip install --no-cache-dir \
     "fastapi==0.115.*" \
-    "uvicorn==0.32.*"
+    "uvicorn==0.32.*" \
+    "httpx==0.27.*" \
+    "numpy==1.26.*" \
+    "scikit-learn==1.5.*" \
+    "joblib==1.4.*"
 
 # 只复制 prediction 包，避免把 app/ 与重依赖代码打进镜像层语义混乱
 COPY prediction ./prediction
+
+# 宝宝模型卷挂载点
+RUN mkdir -p /data/predict-models
+ENV PREDICT_MODEL_DIR=/data/predict-models
 
 EXPOSE 8001
 

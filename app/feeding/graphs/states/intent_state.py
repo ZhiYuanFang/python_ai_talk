@@ -23,6 +23,8 @@ class IntentState(BaseModel):
 
     user_input: str = ""
     device_no: str = ""
+    # 登录 wx；预测问答带正值时传给 Go 内部 GET
+    wx_id: int = 0
     # 原 state["model_config"]；避免与 BaseModel.model_config 撞名
     llm_model: Dict[str, Any] = Field(default_factory=dict)
 

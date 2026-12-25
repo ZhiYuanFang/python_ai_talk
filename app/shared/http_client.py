@@ -383,7 +383,9 @@ class HttpClient:
             logger.error(f"批量写历史失败: device_no={device_no}, error={str(e)}")
             raise
 
-    async def get_predict_active_eta(self, device_no: str) -> List[Dict[str, Any]]:
+    async def get_predict_active_eta(
+        self, device_no: str, wx_id: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
         """
         拉取宝宝进行中计时 ETA 列表（voice internal）。
 
@@ -417,9 +419,18 @@ class HttpClient:
 
         url = f"{base}/voice/internal/api/predict/active-eta"
         headers = {"X-Device-Gateway-Internal-Secret": secret}
-        params = {"deviceNo": dn}
+        params: Dict[str, Any] = {"deviceNo": dn}
+        # 有正 wxId 才附带，供 Go 按已存选用选轨；无 wxId 仅 deviceNo 读基础轨
         try:
-            logger.info(f"进行中 ETA GET: {url}, deviceNo={dn}")
+            wx = int(wx_id) if wx_id is not None else 0
+        except (TypeError, ValueError):
+            wx = 0
+        if wx > 0:
+            params["wxId"] = wx
+        try:
+            logger.info(
+                f"进行中 ETA GET: {url}, deviceNo={dn}, wxId={params.get('wxId', '')}"
+            )
             response = await self._client.get(url, params=params, headers=headers)
             response.raise_for_status()
             payload = self._unwrap_go_data(response.json())
@@ -435,7 +446,9 @@ class HttpClient:
             logger.error(f"进行中 ETA 拉取失败: device_no={dn}, error={str(e)}")
             raise
 
-    async def get_predict_imminent_pending(self, device_no: str) -> List[Dict[str, Any]]:
+    async def get_predict_imminent_pending(
+        self, device_no: str, wx_id: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
         """
         拉取宝宝即将发生事件 pending 列表（voice internal）。
 
@@ -468,9 +481,17 @@ class HttpClient:
 
         url = f"{base}/voice/internal/api/predict/imminent/pending"
         headers = {"X-Device-Gateway-Internal-Secret": secret}
-        params = {"deviceNo": dn}
+        params: Dict[str, Any] = {"deviceNo": dn}
         try:
-            logger.info(f"imminent pending GET: {url}, deviceNo={dn}")
+            wx = int(wx_id) if wx_id is not None else 0
+        except (TypeError, ValueError):
+            wx = 0
+        if wx > 0:
+            params["wxId"] = wx
+        try:
+            logger.info(
+                f"imminent pending GET: {url}, deviceNo={dn}, wxId={params.get('wxId', '')}"
+            )
             response = await self._client.get(url, params=params, headers=headers)
             response.raise_for_status()
             payload = self._unwrap_go_data(response.json())

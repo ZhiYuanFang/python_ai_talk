@@ -33,6 +33,7 @@ data/chroma_db/
 
 # Models
 data/models/
+data/predict-models/
 
 # Environment
 .env

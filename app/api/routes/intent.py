@@ -164,6 +164,7 @@ async def _run_cold_intent(
     model_config: Dict[str, Any],
     full_events: list,
     leaf_events: list,
+    wx_id: int = 0,
 ) -> IntentResponse:
     """冷启动意图流程：父名检测 → 图执行 → feeding 后处理（供流式使用）。"""
     # 精确父名 → 强制消歧
@@ -180,6 +181,7 @@ async def _run_cold_intent(
     initial_state = IntentState(
         user_input=text,
         device_no=device_no,
+        wx_id=int(wx_id or 0),
         llm_model=model_config,
         event_dictionary=leaf_events,
         event_dictionary_full=full_events,
@@ -337,6 +339,7 @@ async def _run_one_sync_attempt(
     model_config: Dict[str, Any],
     full_events: list,
     leaf_events: list,
+    wx_id: int = 0,
 ) -> IntentResponse:
     """
     单次同步意图尝试：pending 续聊或冷启动。
@@ -356,6 +359,7 @@ async def _run_one_sync_attempt(
         model_config=model_config,
         full_events=full_events,
         leaf_events=leaf_events,
+        wx_id=wx_id,
     )
 
 
@@ -366,8 +370,11 @@ async def analyze_intent(request: IntentRequest):
 
     每句直接进图，不按设备占坑或挂起。
     """
+    from app.feeding.services.predict_wx import set_predict_wx_id
+
+    set_predict_wx_id(request.wx_id)
     logger.info(
-        f"非流式意图: device_no={request.device_no}, "
+        f"非流式意图: device_no={request.device_no}, wx_id={request.wx_id}, "
         f"text={request.text[:50]}..., conversation_id={request.conversation_id}"
     )
     full_events, leaf_events = await _prepare_dictionaries()
@@ -380,6 +387,7 @@ async def analyze_intent(request: IntentRequest):
             model_config=model_config,
             full_events=full_events,
             leaf_events=leaf_events,
+            wx_id=int(request.wx_id or 0),
         )
     except Exception as exc:
         logger.exception("非流式意图异常 device=%s: %s", request.device_no, exc)
@@ -393,9 +401,12 @@ async def analyze_intent_stream(request: IntentRequest):
 
     每句推送本轮 thinking 与终答，不因同设备已有请求而挂起。
     """
+    from app.feeding.services.predict_wx import set_predict_wx_id
+
+    set_predict_wx_id(request.wx_id)
     logger.info(
-        f"意图分析流式请求: device_no={request.device_no}, text={request.text[:50]}..., "
-        f"conversation_id={request.conversation_id}"
+        f"意图分析流式请求: device_no={request.device_no}, wx_id={request.wx_id}, "
+        f"text={request.text[:50]}..., conversation_id={request.conversation_id}"
     )
 
     full_events, leaf_events = await _prepare_dictionaries()
@@ -408,6 +419,7 @@ async def analyze_intent_stream(request: IntentRequest):
             full_events=full_events,
             leaf_events=leaf_events,
             model_config=model_config,
+            wx_id=int(request.wx_id or 0),
         ),
         media_type="text/event-stream",
         headers=_sse_headers(),
@@ -432,6 +444,7 @@ async def _stream_intent(
     full_events: list,
     leaf_events: list,
     model_config: Dict[str, Any],
+    wx_id: int = 0,
 ) -> AsyncGenerator[str, None]:
     """
     推送本句 thinking 与终答。
@@ -466,6 +479,7 @@ async def _stream_intent(
                             full_events=full_events,
                             leaf_events=leaf_events,
                             model_config=model_config,
+                            wx_id=wx_id,
                         ):
                             if chunk:
                                 yield chunk
@@ -484,6 +498,7 @@ async def _stream_intent(
                 full_events=full_events,
                 leaf_events=leaf_events,
                 model_config=model_config,
+                wx_id=wx_id,
             ):
                 if chunk:
                     yield chunk
@@ -565,6 +580,7 @@ async def _iter_cold_thinking(
     full_events: list,
     leaf_events: list,
     model_config: Dict[str, Any],
+    wx_id: int = 0,
 ) -> AsyncGenerator[tuple, None]:
     """
     冷启动仅推 thinking；最后一次 yield (None, IntentResponse)。
@@ -585,6 +601,7 @@ async def _iter_cold_thinking(
     initial_state = IntentState(
         user_input=text,
         device_no=device_no,
+        wx_id=int(wx_id or 0),
         llm_model=model_config,
         event_dictionary=leaf_events,
         event_dictionary_full=full_events,

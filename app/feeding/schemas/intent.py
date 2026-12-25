@@ -57,6 +57,12 @@ class IntentRequest(BaseModel):
             description="设备编号（内部契约 snake_case，可过渡双收 camel）",
         ),
     ]
+    # 可选登录 wx；有正值时预测问答传给 Go 内部 GET 选轨
+    wx_id: Optional[int] = Field(
+        default=None,
+        validation_alias=AliasChoices("wx_id", "wxId"),
+        description="登录用户 wxId；缺省则内部 GET 不带该参数",
+    )
     # Go 可省略；缺省由 llm_client TEMPORARY runtime 选型，不换模、不按 VIP
     model: Optional[ModelConfig] = Field(
         default=None,

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-预测问答、算法兜底、预测维度合并与 python-prediction 服务骨架的行为规格。 Predict next/active channels and related deploy scaffolding.
+预测问答、算法兜底、预测维度合并与 python-prediction 按宝宝在线学习的行为规格。 Predict next/active channels and per-baby online ML.
 
 <!-- migrated-from: intent-predict-algo-fallback, intent-predict-qa, predict-ask-aspect, predict-go-before-interval -->
 
@@ -120,7 +120,7 @@ Classification of `predict` / `predict_channel` / `time_answer` SHALL be produce
 
 ### Requirement: speak_predict SHALL answer from Go predict stores by channel
 
-When `target_type` is `predict` (or read with `read_source=predict`), the intent graph SHALL route to a predict speak path (not `speak_history` as primary). For `predict_channel=active` the service MUST load active ETAs via the existing voice internal active-eta GET and match the spoken event. For `predict_channel=next` the service MUST load imminent pending via voice internal GET `GET /voice/internal/api/predict/imminent/pending?deviceNo=` (twin Go) and match by event id.
+When `target_type` is `predict` (or read with `read_source=predict`), the intent graph SHALL route to a predict speak path. Active/next MUST load Go ETA/imminent and match by event id. Positive `wxId` MUST be sent on both GETs. talk MUST NOT switch rails by Pro entitlement. Missing `wxId` MUST read the basic rail. Empty Pro pending MUST NOT be filled from the basic rail. Appointment events MUST use appointment-next. Pro expect fields MUST come from the Pro item, not the basic rail.
 
 #### Scenario: Active remain before deadline
 
@@ -143,6 +143,30 @@ When `target_type` is `predict` (or read with `read_source=predict`), the intent
 - **THEN** 系统 MUST 进入本地算法（及语境史 + LLM）兜底路径
 - **AND** MUST NOT 仅因缺失 Go 预测数据而输出「上一次」加「用时」类查史完成句
 - **AND** MUST NOT 在仍可跑算法兜底时仅以「暂时估不准」结束（样本不足等算法降级除外）
+
+#### Scenario: 选用 Pro 的 wx 读 Pro 锚点
+
+- **WHEN** 预测问答请求带正 `wxId`，Go 因该 wx 当前选用为 Pro 且权益有效而返回 Pro 轨 `nextAt`
+- **THEN** 播报 MUST 使用该 Pro 锚点
+- **AND** MUST NOT 改用基础轨同一事件的 `nextAt`
+
+#### Scenario: 有 Pro 权益但未选用仍读基础轨
+
+- **WHEN** 请求带正 `wxId`，该 wx 持有有效 Pro，但 Go 按已存选用返回基础轨 `nextAt`
+- **THEN** 播报 MUST 使用该基础轨锚点
+- **AND** talk MUST NOT 因 catalog 已开通而改用 Pro 时刻
+
+#### Scenario: 选用 Pro 但 Pro 待办为空
+
+- **WHEN** 请求带正 `wxId`，Go 因该 wx 当前选用为 Pro 返回空 imminent 列表
+- **THEN** talk MUST NOT 改请求不带 `wxId` 的基础轨 GET 来填补该次播报
+- **AND** MUST 按既有空结果/算法兜底路径处理，且 MUST NOT 把基础 `nextAt` 说成 Pro 预测
+
+#### Scenario: 选用 Pro 时进行中结束来自 Pro ETA
+
+- **WHEN** 请求带正 `wxId` 且该 wx 当前选用为 Pro，active-eta 命中项含正 `expectEndAt`
+- **THEN** 剩余时长播报 MUST 使用该 Pro `expectEndAt`
+- **AND** MUST NOT 改读基础 active-eta
 
 ### Requirement: 预测问答收归 read 轨
 
@@ -267,7 +291,7 @@ When the local prediction tool has enough samples for expected amount and expect
 
 ### Requirement: 预测先读 Go 的本轮格子
 
-当预测通道为 `next` 或 `active`，且不是预约事件时，系统 MUST 先请求 Go：`next` 使用 imminent/pending，`active` 使用 active-eta。系统 MUST 按事件 id 匹配条目，并只读取本轮格子对应的数：何时用 `nextAt` 或 `expectEndAt`，用时用预计时长，用量用预计用量。该格有有效数字时，系统 MUST 用这个数播报，且 MUST NOT 再拉取近 7 日历史。
+当预测通道为 `next` 或 `active`，且不是预约事件时，系统 MUST 先请求 Go：`next` 使用 imminent/pending，`active` 使用 active-eta。系统 MUST 按事件 id 匹配条目，并只读取本轮格子对应的数：何时用 `nextAt` 或 `expectEndAt`，用时用预计时长，用量用预计用量。该格有有效数字时，系统 MUST 用这个数播报，且 MUST NOT 再拉取近 7 日历史。请求带正 `wxId` 时，Go 读 MUST 带该 `wxId`，以便命中该 wx 当前已存选用轨的格子。talk MUST NOT 自行按 Pro 权益选轨。选用 Pro 且该轨格子为空时，MUST NOT 改读基础轨格子。预约事件 MUST 仍走约定接口。
 
 #### Scenario: 这次要睡多久命中预计时长
 
@@ -279,9 +303,15 @@ When the local prediction tool has enough samples for expected amount and expect
 - **WHEN** 用户问下一次何时，且 Go 返回了 `nextAt` 或 `expectEndAt`
 - **THEN** 系统仍用现有时间点模板播报
 
+#### Scenario: 选用 Pro 时格子来自 Pro 轨
+
+- **WHEN** 请求 `wxId` 对应 wx 当前选用 Pro，且 Pro imminent 条目含预计时长
+- **THEN** 用时回答 MUST 使用该 Pro 预计时长
+- **AND** MUST NOT 改读基础轨时长
+
 ### Requirement: Go 这一格没有时走间隔算法
 
-Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的数时，系统 MUST 使用现有近 7 日间隔算法。系统 MUST NOT 用同一条上另一种数代替所问的格子。预约事件 MUST 仍走约定接口。
+Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的数时，系统 MUST 使用现有近 7 日间隔算法。系统 MUST NOT 用同一条上另一种数代替所问的格子。预约事件 MUST 仍走约定接口。当请求带正 `wxId` 且 Go 已按该 wx 选用返回 Pro 轨时，若 Pro 格子缺少所问的数，系统 MUST NOT 改读基础轨格子；近 7 日兜底结果 MUST NOT 被说成 Pro 机器学习预测。
 
 #### Scenario: 没有预计时长
 
@@ -292,6 +322,12 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 
 - **WHEN** 用户问「还要多久」且 Go 给出了结束时间
 - **THEN** 系统按剩余时间播报，不用预计总时长替换
+
+#### Scenario: 选用 Pro 且 Pro 用时格为空
+
+- **WHEN** 请求带正 `wxId`，Go 按选用返回 Pro imminent，该条无预计时长，用户问这次要睡多久
+- **THEN** 系统 MUST NOT 改读基础轨预计时长
+- **AND** MUST NOT 把随后近 7 日结果称为 Pro 预测
 
 ### Requirement: Go 命中不写入间隔快照
 
@@ -329,14 +365,146 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 - **WHEN** 服务以 Docker 默认命令启动
 - **THEN** 健康检查可在容器内 `http://127.0.0.1:8001/v1/health` 探测成功
 
-### Requirement: 骨架期不含预测模型业务 API
+### Requirement: python-prediction SHALL 按宝宝在线学习
 
-本变更范围内，`python-prediction` MUST NOT 实现预测机器学习模型的训练或推理业务接口；模型能力留待后续变更。允许仅有健康检查与空壳路由结构。
+`python-prediction` MUST 按 `deviceNo` 隔离支持增量更新的模型。首训样本 MUST 为该宝宝去掉预约后按发生时刻最近最多 100 条非预约历史，MUST 混合各事件，MUST NOT 按预测桶切开训练。预约 MUST NOT 进入学习样本。样本 MUST 经 `GET /device/history/api/v2/list` 的 `page`+`pageSize` 拉取。服务 MUST NOT 直写 Go Redis。非预约合计不足 30 条时 MUST NOT 首训。
 
-#### Scenario: 无模型推理契约
-- **WHEN** 本变更合并后检查对外 API
-- **THEN** 不存在已承诺的预测推理业务路径作为本变更交付物
-- **AND** 健康检查仍可用
+#### Scenario: 满 30 条用最多 100 条首训
+
+- **WHEN** 宝宝非预约合计不少于 30 条且尚无在线模型
+- **THEN** 系统 MUST 用当时最近最多 100 条非预约完成首训
+- **AND** MUST NOT 等待攒满 100 条才首次训练
+
+#### Scenario: 不足 30 条不首训
+
+- **WHEN** 最近非预约历史少于 30 条
+- **THEN** 系统 MUST NOT 产出在线模型
+- **AND** MUST 返回可识别的不足/未就绪结果
+
+#### Scenario: 首训样本混合且不去桶
+
+- **WHEN** 最近非预约记录分属睡眠、配方奶与母乳
+- **THEN** 首训 MUST 使用这些混合记录
+- **AND** MUST NOT 先拆成互不可见的预测桶再分别训练
+
+### Requirement: 新增记录 SHALL 逐条在线学习
+
+已有模型后，每新增一条非预约记录，系统 MUST 对该宝宝模型做增量学习，MUST NOT 再等待新增满 30 条，MUST NOT 因新增路径执行 100 条硬裁而拒绝学习。学习完成后 MUST 立即用更新后的模型推理并返回本次 Pro 预测。预约新增 MUST NOT 触发间隔模型学习。
+
+#### Scenario: 新增一条立即学习并预测
+
+- **WHEN** 已有在线模型且成功新建一条非预约记录
+- **THEN** 系统 MUST 用该条更新模型
+- **AND** MUST 用更新后的模型返回本次 `nextAt` 结果
+- **AND** MUST NOT 仍用更新前模型作为本次最终预测
+
+#### Scenario: 新增超过 100 条仍继续学习
+
+- **WHEN** 首训后累计新增使见过的非预约记录超过 100 条
+- **THEN** 系统 MUST 继续对新增记录做增量学习
+- **AND** MUST NOT 仅因超过 100 条而停止新增学习
+
+### Requirement: 改删 SHALL 取近 100 条重建
+
+用户手动修改或删除历史，以及补记导致既有窗口语义变化时，系统 MUST 重新拉取去掉预约后按发生时刻最近最多 100 条非预约，重建该宝宝模型，再用重建后的模型推理。重建完成前 MUST NOT 把改删前模型当作本次最终 Pro 预测。
+
+#### Scenario: 修改用量后重建
+
+- **WHEN** 用户把一条已学习的配方奶用量从 120 改为 80
+- **THEN** 系统 MUST 按近 100 条非预约重建模型
+- **AND** MUST 用重建后的模型返回预测
+
+#### Scenario: 删除记录后重建
+
+- **WHEN** 用户删除一条已进入模型的非预约记录
+- **THEN** 系统 MUST 按近 100 条非预约重建模型
+- **AND** MUST NOT 继续把已删记录当作有效学习事实
+
+### Requirement: 学习 SHALL 使用混合历史且出口仍按今日桶
+
+学习 MUST 让模型接触混合事件及其用量、用时，MUST NOT 以亲和钟点权重、月龄半衰期、直方图护栏或漏记追赶作为 Pro 预测规则。推理出口 MUST 仍按今日预测桶：`mergePredict=true` 且有子的根只输出根级正 `nextAt`，MUST NOT 挂 `expectKind`、用量或用时；非合并事件在有把握时 MUST 可带 expect。模型 MUST 能在学习中使用合并根下叶子的用量或用时。某桶无法给出正 `nextAt` 时 MUST 省略该桶，MUST NOT 伪造时刻。
+
+#### Scenario: 合并根只出根时刻
+
+- **WHEN** 喂养根为合并预测且推理成功
+- **THEN** 该根条目 MUST 含正 `nextAt`
+- **AND** MUST NOT 含 `expectKind`、`expectDurationSec` 或 `expectAmount`
+
+#### Scenario: 合并学习仍可见叶子量
+
+- **WHEN** 合并喂养根下存在配方奶用量与母乳时长记录并完成学习
+- **THEN** 学习过程 MUST 能使用这些叶子量
+- **AND** 出口仍 MUST 只给根级 `nextAt`
+
+#### Scenario: 非合并可带 expect
+
+- **WHEN** 非合并配方奶推理成功且用量有把握
+- **THEN** 该条 MUST 含正 `nextAt`、`expectKind=amount` 与正 `expectAmount`
+
+### Requirement: Pro 未就绪 MUST NOT 亲和冒充
+
+无模型、首训不足或推理失败时，系统 MUST 返回未就绪或空事件列表，MUST NOT 调用亲和算法、Flutter 本地预测或基础轨 Redis 填补 Pro `nextAt`。
+
+#### Scenario: 无模型不回落亲和
+
+- **WHEN** 该宝宝尚无在线模型
+- **THEN** 推理 MUST 返回未就绪
+- **AND** MUST NOT 输出亲和算出的 Pro `nextAt`
+
+### Requirement: 推理响应 SHALL 含 expect 与进行中 ETA
+
+推理成功时，非合并且模型有把握的条目 MUST 带与基础待办对齐的 expect 字段。对非合并进行中计时，响应 MUST 含 `activeEtas` 项（`rootEventId`、`leafEventId`、`startAt`，有把握时正 `expectEndAt`）。合并根进行中项 MUST NOT 要求正 `expectEndAt`。单桶输出 MUST 只取决于该宝宝在线模型与当前有效历史，MUST NOT 因单桶样本少而改走亲和回落。
+
+#### Scenario: 非合并推理带 expect
+
+- **WHEN** 非合并睡眠桶推理成功且用时有把握
+- **THEN** 该条 MUST 含 `eventId`、正 `nextAt`、`expectKind=duration` 与正 `expectDurationSec`
+
+#### Scenario: 非合并进行中给出预计结束
+
+- **WHEN** 非合并睡眠正在计时且该桶用时预测可用
+- **THEN** `activeEtas` MUST 含该进行中项及正 `expectEndAt`
+
+### Requirement: 推理结果含结构化节律告警
+
+推理结果 MUST 能为每个有风险的非预约事件附带结构化告警列表。每条 MUST 含 `level`、`eventId`、`code`、`message`。列表 MUST 可按重要性排序，供客户端展示最重要一条与全文。
+
+#### Scenario: 多条告警可排序
+
+- **WHEN** 推理判定同一宝宝有不少于两条节律告警
+- **THEN** 响应 MUST 给出可比较 `level` 的结构化列表
+- **AND** MUST NOT 只返回无法拆分的整段自然语言而不带 `eventId`/`code`
+
+### Requirement: 到期后模型文件可保留
+
+某宝宝全部绑定 wx 均无有效 Pro 时，系统 MUST 停止为新的 Pro 读路径依赖其推理结果，但 MAY 保留该宝宝模型文件以便再次开通。再次开通且最近非预约历史仍不少于 30 条时 MUST 允许复用，或按当时最近最多 100 条非预约重建在线模型。
+
+#### Scenario: 再开通可复用模型
+
+- **WHEN** 宝宝曾训过模型，全部 Pro 到期后又有 wx 重新获得有效 Pro，且最近非预约历史不少于 30 条
+- **THEN** 系统 MUST 能再次为该宝宝推理
+- **AND** MUST NOT 要求用户手工上传模型文件
+
+### Requirement: 语音来源预测问答 MUST 消费请求中的 wxId
+
+当意图请求来自语音对话且带正 `wx_id`/`wxId` 时，预测问答 MUST 把该值传给 Go 内部 imminent 与 active-eta GET，由该 wx 当前已存选用决定基础轨或 Pro 轨。系统 MUST NOT 按 `deviceNo` 反查 wx。系统 MUST NOT 仅因该 wx 持有 Pro 权益就改读 Pro 轨。请求无正 `wxId` 时 MUST 读基础轨。确认续聊 MUST 使用当次请求的 `wxId`，MUST NOT 依赖 pending 里保存的选轨身份。
+
+#### Scenario: 语音请求带正 wxId 读该 wx 选用轨
+
+- **WHEN** 语音来源的预测问答请求带正 `wxId`，Go 因该 wx 当前选用返回对应轨的 `nextAt`
+- **THEN** 播报 MUST 使用该轨锚点
+- **AND** MUST NOT 改读另一轨同一事件的时刻
+
+#### Scenario: 语音请求无 wxId 读基础轨
+
+- **WHEN** 语音来源的预测问答请求未带正 `wxId`
+- **THEN** talk MUST 按无 `wxId` 读取基础轨
+- **AND** MUST NOT 用 `deviceNo` 反查某个绑定 wx 来选轨
+
+#### Scenario: 确认续聊使用当次 wxId
+
+- **WHEN** 上一轮预测问答进入确认，本轮确认请求带正 `wxId`
+- **THEN** 确认后的预测播报 MUST 使用本轮请求的 `wxId` 向 Go 取数
 
 ### Requirement: Predict next channel SHALL match by eventId and MAY reverse-match parentEventName
 

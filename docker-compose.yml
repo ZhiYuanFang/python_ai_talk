@@ -64,8 +64,15 @@ services:
     environment:
       TZ: Asia/Shanghai
       LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      # 拉取最近 30 条非预约样本：同网 history 基址，禁止直连他库
+      HISTORY_SERVICE_URL: "${HISTORY_SERVICE_URL:-}"
+      DEVICE_GATEWAY_INTERNAL_SECRET: "${DEVICE_GATEWAY_INTERNAL_SECRET:-}"
+      PREDICT_MODEL_DIR: /data/predict-models
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8001/v1/health || exit 1"]
       interval: 10s
       timeout: 3s
       retries: 6
+    volumes:
+      # 宝宝模型持久卷；重建容器后既有模型仍可加载
+      - ./data/predict-models:/data/predict-models

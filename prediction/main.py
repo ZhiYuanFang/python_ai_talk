@@ -2,9 +2,8 @@
 python-prediction FastAPI 入口
 
 业务说明：
-预测机器学习模型微服务的启动入口。本阶段仅注册健康检查路由，
+预测机器学习模型微服务的启动入口。注册健康检查与内部训推路由，
 默认监听 8001，与 python-ai-talk（8000）端口隔离。
-模型推理等业务 API 由后续变更接入，本文件不预埋假接口。
 """
 
 import logging
@@ -37,8 +36,8 @@ logger = logging.getLogger("python-prediction")
 # 创建 FastAPI 应用；title 用于 OpenAPI 文档标识服务名
 app = FastAPI(
     title="python-prediction",
-    description="预测机器学习模型服务（骨架阶段仅健康检查）",
-    version="0.1.0",
+    description="预测机器学习模型服务（按宝宝训练/推理）",
+    version="0.2.0",
 )
 
 # 允许跨域，便于本地联调；生产可由网关统一约束
@@ -50,7 +49,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 挂载 /v1 业务前缀（当前仅 /v1/health）
+# 挂载 /v1 业务前缀（健康检查 + 内部训推）
 app.include_router(api_router, prefix="/v1")
 
 
@@ -62,7 +61,7 @@ async def on_startup():
     业务逻辑：
     记录服务启动日志，确认骨架进程已就绪。后续可在此加载模型权重。
     """
-    logger.info("python-prediction 已启动（骨架模式，无模型推理）")
+    logger.info("python-prediction 已启动（按宝宝训推，不写 Redis）")
 
 
 if __name__ == "__main__":

@@ -265,6 +265,15 @@ async def speak_predict(state: Any) -> Dict[str, Any]:
     if aspect not in ("when", "amount", "duration"):
         aspect = "when"
     device_no = state_get(state, "device_no") or ""
+    from app.feeding.services.predict_wx import get_predict_wx_id
+
+    wx_id = 0
+    try:
+        wx_id = int(state_get(state, "wx_id") or 0)
+    except (TypeError, ValueError):
+        wx_id = 0
+    if wx_id <= 0:
+        wx_id = get_predict_wx_id()
     full_events = (
         state_get(state, "event_dictionary_full")
         or state_get(state, "event_dictionary")
@@ -311,7 +320,9 @@ async def speak_predict(state: Any) -> Dict[str, Any]:
         try:
             if channel == "active":
                 # active：先整条命中；有正结束用模板，无结束走进行中降级（不编造钟点）
-                eta_items = await http_client.get_predict_active_eta(device_no)
+                eta_items = await http_client.get_predict_active_eta(
+                    device_no, wx_id=wx_id if wx_id > 0 else None
+                )
                 active_item = match_active_item(eid, eta_items, full_events)
                 if active_item is None:
                     active_item, kin_name = _kin_predict_active_item(
@@ -335,7 +346,9 @@ async def speak_predict(state: Any) -> Dict[str, Any]:
                         content = format_active_in_progress_answer(speak_name)
             else:
                 # next：eventId 优先，根名可经 parentEventName 反推（见 match_imminent_item）
-                pending = await http_client.get_predict_imminent_pending(device_no)
+                pending = await http_client.get_predict_imminent_pending(
+                    device_no, wx_id=wx_id if wx_id > 0 else None
+                )
                 next_item = match_imminent_item(eid, pending, full_events)
                 anchor: Optional[int] = None
                 if next_item is not None:
@@ -391,6 +404,7 @@ async def speak_predict(state: Any) -> Dict[str, Any]:
             full_events=full_events,
             channel=channel,
             aspect=aspect,
+            wx_id=wx_id,
         )
         if go_text:
             intent["content"] = go_text
@@ -410,6 +424,7 @@ async def speak_predict(state: Any) -> Dict[str, Any]:
         full_events=full_events,
         is_appointment=is_appt,
         aspect=aspect,
+        wx_id=wx_id,
     )
     content = _guard_no_history_duration(content, uncertainty_message(ename))
     intent["content"] = content
@@ -427,6 +442,7 @@ async def _go_measure_answer(
     full_events: List[Dict[str, Any]],
     channel: str,
     aspect: str,
+    wx_id: int = 0,
 ) -> str:
     """
     用量或用时先读 Go 的该格。
@@ -435,10 +451,14 @@ async def _go_measure_answer(
     """
     try:
         if channel == "active":
-            items = await http_client.get_predict_active_eta(device_no)
+            items = await http_client.get_predict_active_eta(
+                device_no, wx_id=wx_id if wx_id > 0 else None
+            )
             item = match_active_item(event_id, items, full_events)
         else:
-            items = await http_client.get_predict_imminent_pending(device_no)
+            items = await http_client.get_predict_imminent_pending(
+                device_no, wx_id=wx_id if wx_id > 0 else None
+            )
             item = match_imminent_item(event_id, items, full_events)
     except Exception as exc:
         logger.warning(
@@ -476,6 +496,7 @@ async def _cold_path_answer(
     full_events: List[Dict[str, Any]],
     is_appointment: bool,
     aspect: str = "when",
+    wx_id: int = 0,
 ) -> str:
     """算法/预约 +（按需）语境史 + LLM；样本不足直接降级。"""
     from app.feeding.services.predict_qa import missing_aspect_message
@@ -515,6 +536,7 @@ async def _cold_path_answer(
         tool=tool,
         event_name=event_name,
         aspect=aspect,
+        wx_id=wx_id,
     )
 
 
@@ -695,6 +717,7 @@ async def _llm_predict_answer(
     tool: PredictToolResult,
     event_name: str,
     aspect: str = "when",
+    wx_id: int = 0,
 ) -> str:
     """原话 + 工具 JSON（+ 按需紧凑史）→ LLM 终答。"""
     tool_json = json.dumps(tool.to_prompt_dict(), ensure_ascii=False)
@@ -717,6 +740,11 @@ async def _llm_predict_answer(
         f"{hist_block}"
         "请依据以上信息回答用户。"
     )
+    if wx_id > 0:
+        user_payload += (
+            "\n若本轮是近7日算法兜底，结果不是 Pro 机器学习预测，"
+            "禁止改读或转述基础轨用量/用时，也禁止把该结果称为 Pro 预测。"
+        )
     cfg = llm_model_config_from_mapping(state_get(state, "llm_model") or {})
     try:
         content = await stream_llm_collect(

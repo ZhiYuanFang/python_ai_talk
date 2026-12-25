@@ -1,0 +1,24 @@
+# Spec Delta
+
+## MODIFIED Requirements
+
+### Requirement: 可选预留 PYTHON_PREDICTION_URL
+
+基线或 `.env.example` MUST 文档化 `PYTHON_PREDICTION_URL`（默认同网地址 `http://python-prediction:8001`）。`python-ai-talk` 在预测问答选轨时 MAY 经 Go 内部 GET 完成，MUST NOT 把 Flutter 客户端直连该 URL 作为产品路径。Go 对 prediction 的训练/推理调用 MUST 使用该 URL（或等价同网地址）。`python-prediction` 拉取训推样本时 MUST 使用既有 history 列表接口，MUST 能配置同网 history 基址。prediction MUST 能读取事件目录中的 `mergePredict`、`eventType`、`parentId` 与预约标志以划分预测桶，并 MUST 能读取宝宝生日供亲和回落计算半衰期。
+
+#### Scenario: 文档或 env 模板出现预留
+
+- **WHEN** 检查 `.env.example` 或基线 environment
+- **THEN** 可见 `PYTHON_PREDICTION_URL` 占位或其文档说明
+- **AND** 现有意图预测行为不因该预留而改变
+
+#### Scenario: Go 可定位 prediction 服务
+
+- **WHEN** 同网部署且配置了默认 `PYTHON_PREDICTION_URL`
+- **THEN** Go MUST 能向 `python-prediction:8001`（或配置值）发起训练/推理 HTTP
+
+#### Scenario: prediction 能读合并预测标志
+
+- **WHEN** prediction 为某宝宝划分学习单元
+- **THEN** 其 MUST 能从事件目录得到各根的 `mergePredict` 与亲子关系
+- **AND** MUST NOT 仅凭 history 行 `eventId` 忽略合并预测配置
