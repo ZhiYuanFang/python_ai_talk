@@ -50,6 +50,11 @@ def baby_dir(device_no: str) -> Path:
     return path
 
 
+def baby_dir_readonly(device_no: str) -> Path:
+    """只读定位宝宝模型目录，不创建目录或文件。"""
+    return model_dir() / _safe_name(device_no)
+
+
 def published_model_path(device_no: str) -> Path:
     return baby_dir(device_no) / "model.joblib"
 
@@ -60,6 +65,34 @@ def sidecar_model_path(device_no: str) -> Path:
 
 def meta_path(device_no: str) -> Path:
     return baby_dir(device_no) / "meta.json"
+
+
+def published_model_path_readonly(device_no: str) -> Path:
+    return baby_dir_readonly(device_no) / "model.joblib"
+
+
+def meta_path_readonly(device_no: str) -> Path:
+    return baby_dir_readonly(device_no) / "meta.json"
+
+
+def load_meta_readonly(device_no: str) -> Dict[str, Any]:
+    """只读 meta；缺文件或损坏时返回空进度，不创建目录。"""
+    path = meta_path_readonly(device_no)
+    empty = {
+        "lastLearnedHistoryId": 0,
+        "lastLearnedStartTime": 0,
+        "trainedAt": 0,
+        "version": 0,
+    }
+    if not path.is_file():
+        return empty
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception as exc:
+        logger.warning("meta 损坏 deviceNoLen=%d err=%s", len(device_no), exc)
+    return empty
 
 
 def load_meta(device_no: str) -> Dict[str, Any]:

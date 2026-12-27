@@ -1,17 +1,17 @@
 """
-prediction 内部训练 / 推理路由
+prediction 内部训练 / 推理 / 只读状态路由
 
 业务说明：
-供 Go 调用。须内部密钥。不写 Redis。
+供 Go 调用。须内部密钥。不写 Redis。status 不训练、不推理、不写模型。
 """
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from prediction.auth import require_internal_secret
-from prediction.service import infer_device, train_device
+from prediction.service import infer_device, model_status, train_device
 
 router = APIRouter(prefix="/internal", tags=["内部训推"])
 
@@ -41,6 +41,21 @@ class InferBody(DeviceBody):
         validation_alias=AliasChoices("mutation", "historyMutation"),
         description="create=新增增量学习；rebuild=改删/补记重建；none=只读推理",
     )
+
+
+@router.get("/status", summary="只读查询宝宝模型是否完成")
+def internal_status(
+    request: Request,
+    deviceNo: str = Query("", description="宝宝设备号"),
+    _: None = Depends(require_internal_secret),
+):
+    dn = str(deviceNo or request.query_params.get("device_no") or "").strip()
+    try:
+        return model_status(dn)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"状态查询失败: {exc}") from exc
 
 
 @router.post("/train", summary="按宝宝首训/训练")

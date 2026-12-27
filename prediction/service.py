@@ -13,13 +13,17 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
+import joblib
+
 from prediction.alerts import build_alerts
 from prediction.catalog import EventCatalog
 from prediction.model_store import (
     device_lock,
     has_published_model,
     load_meta,
+    load_meta_readonly,
     load_published_model,
+    published_model_path_readonly,
     publish_model,
     save_meta,
 )
@@ -106,6 +110,53 @@ def _rebuild(device_no: str, catalog: EventCatalog) -> tuple[Optional[Dict[str, 
         pages,
     )
     return model, window, count
+
+
+def model_status(device_no: str) -> Dict[str, Any]:
+    """
+    只读查询宝宝是否已有可用在线模型。
+
+    不训练、不推理、不写盘、不创建模型目录。
+    """
+    dn = str(device_no or "").strip()
+    if not dn:
+        raise ValueError("deviceNo 不能为空")
+    path = published_model_path_readonly(dn)
+    meta = load_meta_readonly(dn)
+    trained_at = int(meta.get("trainedAt") or 0)
+    version = int(meta.get("version") or 0)
+    if not path.is_file():
+        return {
+            "trained": False,
+            "reason": "no_model",
+            "trainedAt": trained_at,
+            "version": version,
+        }
+    try:
+        model = joblib.load(path)
+    except Exception as exc:
+        logger.warning("只读加载模型失败 deviceNoLen=%d err=%s", len(dn), exc)
+        return {
+            "trained": False,
+            "reason": "unreadable_model",
+            "trainedAt": trained_at,
+            "version": version,
+        }
+    if isinstance(model, dict):
+        version = int(model.get("version") or version or 0)
+    if not is_online_model(model):
+        return {
+            "trained": False,
+            "reason": "legacy_model",
+            "trainedAt": trained_at,
+            "version": version,
+        }
+    return {
+        "trained": True,
+        "reason": "",
+        "trainedAt": trained_at,
+        "version": version,
+    }
 
 
 def train_device(device_no: str) -> Dict[str, Any]:
