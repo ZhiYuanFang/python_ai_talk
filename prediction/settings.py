@@ -15,6 +15,11 @@ def history_service_url() -> str:
     return str(os.getenv("HISTORY_SERVICE_URL") or "").strip().rstrip("/")
 
 
+def voice_service_url() -> str:
+    """voice-service 同网基址，供重训完成后内部回调。"""
+    return str(os.getenv("VOICE_SERVICE_URL") or "").strip().rstrip("/")
+
+
 def internal_secret() -> str:
     """与 Go 内部调用同源的共享密钥。"""
     return str(os.getenv("DEVICE_GATEWAY_INTERNAL_SECRET") or "").strip()
