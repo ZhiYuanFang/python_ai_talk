@@ -18,7 +18,8 @@ RUN pip install --no-cache-dir \
     "httpx==0.27.*" \
     "numpy==1.26.*" \
     "scikit-learn==1.5.*" \
-    "joblib==1.4.*"
+    "joblib==1.4.*" \
+    "redis==5.*"
 
 # 只复制 prediction 包，避免把 app/ 与重依赖代码打进镜像层语义混乱
 COPY prediction ./prediction

@@ -1281,6 +1281,16 @@ python-ai-talk 的生产镜像构建文件 SHALL 为仓库根目录 `Dockerfile.
 - **THEN** 其 MUST 能从事件目录得到各根的 `mergePredict` 与亲子关系
 - **AND** MUST NOT 仅凭 history 行 `eventId` 忽略合并预测配置
 
+### Requirement: python-prediction MUST 能配置 Redis 与 Pro 投递依赖
+
+`python-prediction` MUST 能读取 `REDIS_URL`、Rabbit 管理 API、`DEVICE_SERVICE_URL`、`HISTORY_SERVICE_URL`、`VOICE_SERVICE_URL` 与共享内部密钥。镜像 MUST 安装 Redis 客户端。MUST NOT 把 prediction 训推或写键端口作为 Flutter 产品路径。
+
+#### Scenario: compose 注入写键依赖
+
+- **WHEN** 按基线 compose 启动 python-prediction
+- **THEN** 容器环境 MUST 能提供 Redis 与兄弟仓同网基址
+- **AND** MUST 仍挂载宝宝模型卷
+
 ### Requirement: python-prediction MUST 挂载宝宝模型卷
 
 `python-prediction` 运行时 MUST 将按宝宝的模型目录落到可持久卷。容器重建后，已训模型 MUST 仍可加载。MUST NOT 把宝宝模型提交进 Git。

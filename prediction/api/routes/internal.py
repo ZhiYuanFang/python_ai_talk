@@ -1,8 +1,9 @@
 """
-prediction 内部训练 / 推理 / 只读状态路由
+prediction 内部训练 / 推理 / 只读状态 / 送达路由
 
 业务说明：
-供 Go 调用。须内部密钥。不写 Redis。status 不训练、不推理、不写模型。
+供 Go 调用。须内部密钥。infer/train/status 不写 Redis。
+deliver 学习推理后权威写入 Pro 键并 PUBLISH。status 不训练、不推理、不写模型。
 """
 
 from typing import Optional
@@ -11,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from prediction.auth import require_internal_secret
+from prediction.deliver import deliver_device
 from prediction.service import infer_device, model_status, train_device
 
 router = APIRouter(prefix="/internal", tags=["内部训推"])
@@ -23,6 +25,25 @@ class DeviceBody(BaseModel):
         ...,
         validation_alias=AliasChoices("deviceNo", "device_no"),
         description="宝宝设备号",
+    )
+
+
+class DeliverBody(DeviceBody):
+    created_non_appointment: Optional[bool] = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "createdNonAppointment",
+            "created_non_appointment",
+            "newNonAppointment",
+        ),
+    )
+    mutation: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("mutation", "historyMutation"),
+    )
+    wx_id: Optional[int] = Field(
+        default=0,
+        validation_alias=AliasChoices("wxId", "wx_id"),
     )
 
 
@@ -85,3 +106,18 @@ def internal_infer(body: InferBody, _: None = Depends(require_internal_secret)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"推理失败: {exc}") from exc
+
+
+@router.post("/deliver", summary="学习推理并权威写入 Pro Redis")
+def internal_deliver(body: DeliverBody, _: None = Depends(require_internal_secret)):
+    try:
+        return deliver_device(
+            body.device_no,
+            mutation=str(body.mutation or ""),
+            created_non_appointment=bool(body.created_non_appointment),
+            wx_id=int(body.wx_id or 0),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"送达失败: {exc}") from exc

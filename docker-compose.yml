@@ -66,8 +66,15 @@ services:
       LOG_LEVEL: "${LOG_LEVEL:-INFO}"
       # 拉取最近 30 条非预约样本：同网 history 基址，禁止直连他库
       HISTORY_SERVICE_URL: "${HISTORY_SERVICE_URL:-}"
+      DEVICE_SERVICE_URL: "${DEVICE_SERVICE_URL:-}"
+      VOICE_SERVICE_URL: "${VOICE_SERVICE_URL:-}"
       DEVICE_GATEWAY_INTERNAL_SECRET: "${DEVICE_GATEWAY_INTERNAL_SECRET:-}"
       PREDICT_MODEL_DIR: /data/predict-models
+      REDIS_URL: "${REDIS_URL:-}"
+      MQ_HTTP_API_BASE: "${MQ_HTTP_API_BASE:-}"
+      MQ_USER: "${MQ_USER:-guest}"
+      MQ_PASSWORD: "${MQ_PASSWORD:-guest}"
+      VOICE_PREDICT_IMMINENT_LEAD_SECONDS: "${VOICE_PREDICT_IMMINENT_LEAD_SECONDS:-300}"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8001/v1/health || exit 1"]
       interval: 10s

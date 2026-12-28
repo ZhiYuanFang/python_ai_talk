@@ -61,7 +61,7 @@ async def on_startup():
     业务逻辑：
     记录服务启动日志，确认骨架进程已就绪。后续可在此加载模型权重。
     """
-    logger.info("python-prediction 已启动（按宝宝训推，不写 Redis）")
+    logger.info("python-prediction 已启动（按宝宝训推，deliver 写 Pro Redis）")
 
 
 if __name__ == "__main__":

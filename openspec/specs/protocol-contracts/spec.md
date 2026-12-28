@@ -423,5 +423,14 @@ Go 调用 prediction 只读状态 MUST 携带 `deviceNo` 与内部密钥。成�
 - **WHEN** 只读状态因拉历史失败而无法计数
 - **THEN** 契约 MUST 能区分「未知」与「0 条」
 - **AND** `message` MUST 为中文并说明进度暂时查不到
----
----
+
+### Requirement: prediction deliver 内部契约
+
+Go 调用 `POST /v1/internal/deliver` MUST 携带 `deviceNo` 与内部密钥。请求 MAY 含 `mutation`（create|update|delete|ensure|switch）、`createdNonAppointment` 与正 `wxId`。无密钥 MUST 拒绝。成功写回后若带正 `wxId`，prediction MUST 再调 voice after-write，且该调用 MUST NOT 要求 prediction 自己写 Go 业务库。
+
+#### Scenario: 切轨送达带 wxId
+
+- **WHEN** Go 因切到 Pro 且结果为空通知 deliver 并带正 `wxId`
+- **THEN** prediction MUST 在写回成功后通知 voice after-write
+- **AND** MUST NOT 自行对用户扇出临近提醒
+

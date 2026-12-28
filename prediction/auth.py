@@ -2,7 +2,7 @@
 内部接口密钥校验
 
 业务说明：
-train / infer / status 必须携带 X-Device-Gateway-Internal-Secret。
+train / infer / status / deliver 必须携带 X-Device-Gateway-Internal-Secret。
 健康检查不走本校验。
 """
 
