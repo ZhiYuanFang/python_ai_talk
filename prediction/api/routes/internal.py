@@ -43,7 +43,7 @@ class InferBody(DeviceBody):
     )
 
 
-@router.get("/status", summary="只读查询宝宝模型是否完成")
+@router.get("/status", summary="只读查询宝宝模型运维状态")
 def internal_status(
     request: Request,
     deviceNo: str = Query("", description="宝宝设备号"),

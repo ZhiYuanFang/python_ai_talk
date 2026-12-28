@@ -5,6 +5,7 @@
 首训须宝宝非预约合计不少于 30 条，样本为最近最多 100 条混合非预约。
 新增逐条 partial_fit；改删与补记按近 100 条重建。
 推理出口仍按今日桶。本服务不写 Go Redis，也不走亲和回落。
+只读 status 返回当下门槛进度、学习健康与运维中文说明。
 """
 
 from __future__ import annotations
@@ -112,50 +113,170 @@ def _rebuild(device_no: str, catalog: EventCatalog) -> tuple[Optional[Dict[str, 
     return model, window, count
 
 
-def model_status(device_no: str) -> Dict[str, Any]:
-    """
-    只读查询宝宝是否已有可用在线模型。
+def _head_updates(model: Dict[str, Any], key: str) -> int:
+    """读取在线模型某一头的更新次数。"""
+    head = model.get(key)
+    if not isinstance(head, dict):
+        return 0
+    try:
+        return max(0, int(head.get("n") or 0))
+    except (TypeError, ValueError):
+        return 0
 
-    不训练、不推理、不写盘、不创建模型目录。
-    """
-    dn = str(device_no or "").strip()
-    if not dn:
-        raise ValueError("deviceNo 不能为空")
-    path = published_model_path_readonly(dn)
-    meta = load_meta_readonly(dn)
+
+def _empty_health() -> Dict[str, int]:
+    return {
+        "intervalUpdates": 0,
+        "durationUpdates": 0,
+        "amountUpdates": 0,
+        "lastLearnedHistoryId": 0,
+        "lastLearnedStartTime": 0,
+    }
+
+
+def _inspect_disk(device_no: str) -> Dict[str, Any]:
+    """只读判定盘上模型，不创建目录。"""
+    path = published_model_path_readonly(device_no)
+    meta = load_meta_readonly(device_no)
     trained_at = int(meta.get("trainedAt") or 0)
     version = int(meta.get("version") or 0)
+    health = _empty_health()
     if not path.is_file():
         return {
             "trained": False,
-            "reason": "no_model",
+            "diskReason": "no_model",
             "trainedAt": trained_at,
             "version": version,
+            "health": health,
         }
     try:
         model = joblib.load(path)
     except Exception as exc:
-        logger.warning("只读加载模型失败 deviceNoLen=%d err=%s", len(dn), exc)
+        logger.warning("只读加载模型失败 deviceNoLen=%d err=%s", len(device_no), exc)
         return {
             "trained": False,
-            "reason": "unreadable_model",
+            "diskReason": "unreadable_model",
             "trainedAt": trained_at,
             "version": version,
+            "health": health,
         }
     if isinstance(model, dict):
         version = int(model.get("version") or version or 0)
     if not is_online_model(model):
         return {
             "trained": False,
-            "reason": "legacy_model",
+            "diskReason": "legacy_model",
             "trainedAt": trained_at,
             "version": version,
+            "health": health,
         }
+    last_id = int(model.get("lastHistoryId") or meta.get("lastLearnedHistoryId") or 0)
+    last_start = int(model.get("lastStartTime") or meta.get("lastLearnedStartTime") or 0)
+    health = {
+        "intervalUpdates": _head_updates(model, "interval"),
+        "durationUpdates": _head_updates(model, "duration"),
+        "amountUpdates": _head_updates(model, "amount"),
+        "lastLearnedHistoryId": last_id,
+        "lastLearnedStartTime": last_start,
+    }
     return {
         "trained": True,
-        "reason": "",
+        "diskReason": "",
         "trainedAt": trained_at,
         "version": version,
+        "health": health,
+    }
+
+
+def _count_gate_readonly(device_no: str) -> tuple[bool, int]:
+    """
+    只读计当前非预约条数，满门槛即停。
+
+    拉史或目录失败时返回未知，不编造条数。
+    """
+    try:
+        catalog = EventCatalog.load()
+        count, _pages = count_non_appointment_gate(device_no, catalog)
+        return True, int(count)
+    except Exception as exc:
+        logger.warning("只读门槛计数失败 deviceNoLen=%d err=%s", len(device_no), exc)
+        return False, 0
+
+
+def _ops_reason_message(
+    *,
+    trained: bool,
+    disk_reason: str,
+    sample_known: bool,
+    sample_count: int,
+    sample_gate: int,
+) -> tuple[str, str]:
+    """按当下盘态与门槛生成机器码和运维中文说明。"""
+    unknown_tail = "门槛进度暂时查不到"
+    if disk_reason == "unreadable_model":
+        msg = "模型文件无法读取"
+        if not sample_known:
+            msg = f"{msg}。{unknown_tail}"
+        return "unreadable_model", msg
+    if disk_reason == "legacy_model":
+        msg = "盘上仍是旧版按桶模型，尚未换成在线模型"
+        if not sample_known:
+            msg = f"{msg}。{unknown_tail}"
+        return "legacy_model", msg
+    if not trained:
+        if not sample_known:
+            return disk_reason or "no_model", unknown_tail
+        if sample_count < sample_gate:
+            remain = sample_gate - sample_count
+            return (
+                "insufficient_samples",
+                f"非预约历史不足 {sample_gate} 条，当前 {sample_count} 条，还差 {remain} 条",
+            )
+        return "no_model", "样本已满门槛，但还没有可用在线模型"
+    if sample_known and sample_count < sample_gate:
+        return "", f"模型已完成，但门槛已回落，当前非预约 {sample_count} 条，低于 {sample_gate} 条"
+    if not sample_known:
+        return "", f"已有可用在线模型，但{unknown_tail}"
+    return "", "当前无失败"
+
+
+def model_status(device_no: str) -> Dict[str, Any]:
+    """
+    只读查询宝宝模型运维状态。
+
+    不训练、不推理、不写盘、不创建模型目录。
+    失败原因只看本次查询当下，不回放上次 train/infer 异常。
+    """
+    dn = str(device_no or "").strip()
+    if not dn:
+        raise ValueError("deviceNo 不能为空")
+    disk = _inspect_disk(dn)
+    sample_known, sample_count = _count_gate_readonly(dn)
+    sample_gate = int(MIN_NON_APPT)
+    sample_ready = bool(sample_known and sample_count >= sample_gate)
+    reason, message = _ops_reason_message(
+        trained=bool(disk["trained"]),
+        disk_reason=str(disk.get("diskReason") or ""),
+        sample_known=sample_known,
+        sample_count=sample_count,
+        sample_gate=sample_gate,
+    )
+    health = disk.get("health") or _empty_health()
+    return {
+        "trained": bool(disk["trained"]),
+        "reason": reason,
+        "message": message,
+        "trainedAt": int(disk.get("trainedAt") or 0),
+        "version": int(disk.get("version") or 0),
+        "sampleCount": int(sample_count if sample_known else 0),
+        "sampleGate": sample_gate,
+        "sampleKnown": bool(sample_known),
+        "sampleReady": sample_ready,
+        "intervalUpdates": int(health.get("intervalUpdates") or 0),
+        "durationUpdates": int(health.get("durationUpdates") or 0),
+        "amountUpdates": int(health.get("amountUpdates") or 0),
+        "lastLearnedHistoryId": int(health.get("lastLearnedHistoryId") or 0),
+        "lastLearnedStartTime": int(health.get("lastLearnedStartTime") or 0),
     }
 
 
