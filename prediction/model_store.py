@@ -25,7 +25,6 @@ logger = logging.getLogger(__name__)
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
 _locks: Dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
-_retrain_inflight: Dict[str, bool] = {}
 
 
 def device_lock(device_no: str) -> threading.Lock:
@@ -57,10 +56,6 @@ def baby_dir_readonly(device_no: str) -> Path:
 
 def published_model_path(device_no: str) -> Path:
     return baby_dir(device_no) / "model.joblib"
-
-
-def sidecar_model_path(device_no: str) -> Path:
-    return baby_dir(device_no) / "model.joblib.retrain"
 
 
 def meta_path(device_no: str) -> Path:
@@ -136,29 +131,9 @@ def load_published_model(device_no: str) -> Optional[Any]:
     return joblib.load(path)
 
 
-def publish_model(device_no: str, model: Any, *, sidecar: bool) -> None:
-    """sidecar=True 时先写旁路再原子替换当前模型。"""
+def publish_model(device_no: str, model: Any) -> None:
+    """先写临时文件再原子替换当前已发布模型。"""
     dest = published_model_path(device_no)
-    if sidecar:
-        side = sidecar_model_path(device_no)
-        joblib.dump(model, side)
-        os.replace(side, dest)
-        return
     tmp = dest.with_suffix(".joblib.tmp")
     joblib.dump(model, tmp)
     os.replace(tmp, dest)
-
-
-def try_begin_retrain(device_no: str) -> bool:
-    key = _safe_name(device_no)
-    with _locks_guard:
-        if _retrain_inflight.get(key):
-            return False
-        _retrain_inflight[key] = True
-        return True
-
-
-def end_retrain(device_no: str) -> None:
-    key = _safe_name(device_no)
-    with _locks_guard:
-        _retrain_inflight[key] = False

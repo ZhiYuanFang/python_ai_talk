@@ -10,12 +10,8 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import threading
 import time
-import urllib.error
-import urllib.request
 from typing import Any, Dict, List, Optional
 
 import joblib
@@ -24,7 +20,6 @@ from prediction.alerts import build_alerts
 from prediction.catalog import EventCatalog
 from prediction.model_store import (
     device_lock,
-    end_retrain,
     has_published_model,
     load_meta,
     load_meta_readonly,
@@ -32,7 +27,6 @@ from prediction.model_store import (
     published_model_path_readonly,
     publish_model,
     save_meta,
-    try_begin_retrain,
 )
 from prediction.samples import (
     _end_time,
@@ -46,7 +40,7 @@ from prediction.samples import (
     sample_digest,
     sort_mixed_oldest_first,
 )
-from prediction.settings import MIN_NON_APPT, internal_secret, voice_service_url
+from prediction.settings import MIN_NON_APPT
 from prediction.trainer import (
     fit_online_model,
     infer_online,
@@ -92,7 +86,7 @@ def _load_online(device_no: str) -> Optional[Dict[str, Any]]:
 
 
 def _persist(device_no: str, model: Dict[str, Any]) -> None:
-    publish_model(device_no, model, sidecar=True)
+    publish_model(device_no, model)
     save_meta(
         device_no,
         {
@@ -100,68 +94,8 @@ def _persist(device_no: str, model: Dict[str, Any]) -> None:
             "lastLearnedStartTime": int(model.get("lastStartTime") or 0),
             "trainedAt": int(time.time()),
             "version": int(model.get("version") or 0),
-            "createsSinceTrain": int(model.get("createsSinceTrain") or 0),
         },
     )
-
-
-def _notify_retrain_done(device_no: str, ok: bool, reason: str) -> None:
-    base = voice_service_url()
-    secret = internal_secret()
-    if not base or not secret:
-        logger.warning("重训回调跳过：未配置 VOICE_SERVICE_URL 或内部密钥 deviceNoLen=%d", len(device_no))
-        return
-    payload = json.dumps(
-        {"deviceNo": device_no, "ok": bool(ok), "reason": str(reason or "")},
-        ensure_ascii=False,
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        base + "/voice/internal/api/predict/pro/retrain-done",
-        data=payload,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "X-Device-Gateway-Internal-Secret": secret,
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            resp.read()
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        logger.warning("重训回调失败 deviceNoLen=%d err=%s", len(device_no), exc)
-
-
-def _run_background_retrain(device_no: str) -> None:
-    ok = False
-    reason = ""
-    try:
-        catalog = EventCatalog.load()
-        with device_lock(device_no):
-            model, _window, count = _rebuild(device_no, catalog)
-        ok = model is not None
-        if not ok:
-            reason = "insufficient_samples" if count < MIN_NON_APPT else "rebuild_failed"
-    except Exception as exc:
-        reason = str(exc)
-        logger.warning("后台重训失败 deviceNoLen=%d err=%s", len(device_no), exc)
-    finally:
-        end_retrain(device_no)
-        _notify_retrain_done(device_no, ok, reason)
-
-
-def _maybe_start_retrain(device_no: str, model: Dict[str, Any]) -> bool:
-    created = int(model.get("createsSinceTrain") or 0)
-    if created < MIN_NON_APPT:
-        return False
-    if not try_begin_retrain(device_no):
-        return True
-    threading.Thread(
-        target=_run_background_retrain,
-        args=(device_no,),
-        daemon=True,
-        name="predict-retrain",
-    ).start()
-    return True
 
 
 def _rebuild(device_no: str, catalog: EventCatalog) -> tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], int]:
@@ -169,7 +103,6 @@ def _rebuild(device_no: str, catalog: EventCatalog) -> tuple[Optional[Dict[str, 
     if len(window) < MIN_NON_APPT:
         return None, window, count
     model = fit_online_model(window, catalog)
-    model["createsSinceTrain"] = 0
     _persist(device_no, model)
     logger.info(
         "重建在线模型 deviceNoLen=%d n=%d pages=%d",
@@ -491,12 +424,9 @@ def infer_device(
         return _not_ready("insufficient_samples", gate)
 
     learned = False
-    retrain_started = False
     with device_lock(dn):
         model = _load_online(dn)
         meta = load_meta(dn)
-        if model is not None and "createsSinceTrain" not in model:
-            model["createsSinceTrain"] = int(meta.get("createsSinceTrain") or 0)
         last_id = int((model or {}).get("lastHistoryId") or meta.get("lastLearnedHistoryId") or 0)
         last_start = int((model or {}).get("lastStartTime") or meta.get("lastLearnedStartTime") or 0)
 
@@ -517,10 +447,8 @@ def infer_device(
             elif unseen:
                 window, count, win_pages = fetch_train_window(dn, catalog)
                 model = _learn_unseen(model, window, unseen, catalog)
-                model["createsSinceTrain"] = int(model.get("createsSinceTrain") or meta.get("createsSinceTrain") or 0) + len(unseen)
                 _persist(dn, model)
                 learned = True
-                retrain_started = _maybe_start_retrain(dn, model)
                 logger.info(
                     "增量学习 deviceNoLen=%d unseen=%d unseenPages=%d windowPages=%d",
                     len(dn),
@@ -556,7 +484,7 @@ def infer_device(
         "alerts": alerts,
         "activeEtas": active_etas,
         "samples": digest,
-        "retrainStarted": bool(retrain_started),
+        "retrainStarted": False,
         "learned": learned,
         "mutation": mut,
         "gatePages": gate_pages,
