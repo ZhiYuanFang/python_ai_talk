@@ -499,6 +499,7 @@ def infer_device(
             else:
                 window, count, _wp = fetch_train_window(dn, catalog)
 
+            # 推理 JSON 含关闭根；推演开关只影响 Go 推送过滤与前端卡面。
             raw_events = infer_online(model, window, catalog, now=int(time.time()))
             public_events: List[Dict[str, Any]] = []
             for item in raw_events:

@@ -6,6 +6,7 @@
 时刻与用时按小时学习，推理再乘回秒；用量保持 ml。
 时刻头学习相对查询锚的下一次完整时刻，出口还原为 unix 秒。
 特征含最近事件的 id、用量、用时，以及查询时刻，预测桶只作为查询与出口，不切开训练。
+夜间维只作额外特征：按上海时区 20:00–6:00 打标，不过滤白天样本，推理时不人工加权。
 禁止调用亲和算法，禁止 torch。
 """
 
@@ -35,9 +36,16 @@ logger = logging.getLogger(__name__)
 # 固定东八区，避免 Windows 缺 tzdata 时 ZoneInfo 失败
 _SHANGHAI = timezone(timedelta(hours=8))
 _SLOT = 7
+# 最近几次夜间用时摘要
+_NIGHT_SLEEP_SLOTS = 3
+# 每次夜间用时：开始钟点、用时小时、与前一次夜间用时间隔小时
+_NIGHT_SLOT = 3
 # 时刻/用时标签按小时学习，出口仍用秒
 _HOUR_SCALE = 3600.0
 _AMOUNT_SCALE = 1.0
+# 夜间窗：上海时区 20:00（含）至次日 6:00（不含）
+_NIGHT_START_HOUR = 20
+_NIGHT_END_HOUR = 6
 
 
 def _hour_weekday(ts: int) -> Tuple[float, float]:
@@ -53,6 +61,83 @@ def _duration_sec(row: Dict[str, Any]) -> float:
     if start <= 0 or end <= start:
         return 0.0
     return float(end - start)
+
+
+def _is_night_start(ts: int) -> bool:
+    """开始时刻落在上海时区 20:00（含）至次日 6:00（不含）即为夜间。"""
+    if int(ts or 0) <= 0:
+        return False
+    hour, _weekday = _hour_weekday(int(ts))
+    return hour >= _NIGHT_START_HOUR or hour < _NIGHT_END_HOUR
+
+
+def _night_amount_window_start(query_at: int) -> int:
+    """查询时刻所属「最近一夜」的起点：当天或前一天 20:00。"""
+    q = int(query_at or 0)
+    if q <= 0:
+        return 0
+    dt = datetime.fromtimestamp(q, tz=_SHANGHAI)
+    night_day = dt.date() if dt.hour >= _NIGHT_START_HOUR else (dt - timedelta(days=1)).date()
+    start = datetime(
+        night_day.year,
+        night_day.month,
+        night_day.day,
+        _NIGHT_START_HOUR,
+        0,
+        0,
+        tzinfo=_SHANGHAI,
+    )
+    return int(start.timestamp())
+
+
+def _night_features(history_oldest_first: List[Dict[str, Any]], query_at: int) -> List[float]:
+    """
+    夜间维摘要。
+
+    最近 3 次有正用时的夜间记录，外加最近一夜是否喂养、距最近夜间用时已过多久。
+    缺项填 0，不因没有夜间样本失败。
+    """
+    night_durs: List[Dict[str, Any]] = []
+    for row in history_oldest_first:
+        start = _start_time(row)
+        if start > 0 and _duration_sec(row) > 0 and _is_night_start(start):
+            night_durs.append(row)
+    recent = night_durs[-_NIGHT_SLEEP_SLOTS:]
+    pad = _NIGHT_SLEEP_SLOTS - len(recent)
+    feats: List[float] = [0.0] * (pad * _NIGHT_SLOT)
+    for row in recent:
+        start = _start_time(row)
+        hour, _weekday = _hour_weekday(start)
+        prev_gap = 0.0
+        idx = next((i for i, item in enumerate(night_durs) if item is row), -1)
+        if idx > 0:
+            prev_start = _start_time(night_durs[idx - 1])
+            if prev_start > 0 and start > prev_start:
+                prev_gap = float(start - prev_start)
+        feats.extend(
+            [
+                hour / 24.0,
+                float(_duration_sec(row)) / 3600.0,
+                prev_gap / 3600.0,
+            ]
+        )
+    night_feed = 0.0
+    window_start = _night_amount_window_start(query_at)
+    if window_start > 0:
+        for row in history_oldest_first:
+            start = _start_time(row)
+            if start >= window_start and _is_night_start(start) and _event_number(row) > 0:
+                night_feed = 1.0
+                break
+    elapsed = 0.0
+    if night_durs:
+        last_start = _start_time(night_durs[-1])
+        q = int(query_at or 0)
+        if last_start > 0 and q > last_start:
+            elapsed = float(q - last_start)
+    feats.append(night_feed)
+    feats.append(elapsed / 3600.0)
+    return feats
 
 
 def _new_regressor() -> SGDRegressor:
@@ -116,7 +201,7 @@ def build_features(
     bucket_id: int,
     query_at: int = 0,
 ) -> np.ndarray:
-    """最近 LOOKBACK 条混合事件 + 查询桶 id + 查询时刻。"""
+    """最近 LOOKBACK 条混合事件 + 查询桶 id + 查询时刻 + 夜间维摘要。"""
     tail = history_oldest_first[-FEATURE_LOOKBACK:]
     pad = FEATURE_LOOKBACK - len(tail)
     feats: List[float] = []
@@ -144,6 +229,8 @@ def build_features(
     if starts and q > starts[-1]:
         elapsed = float(q - starts[-1])
     feats.append(elapsed / 3600.0)
+    # 夜间维只追加，不替换混合回看，也不按夜间过滤样本。
+    feats.extend(_night_features(history_oldest_first, q))
     return np.array([feats], dtype=float)
 
 

@@ -367,7 +367,7 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 
 ### Requirement: python-prediction SHALL 按宝宝在线学习
 
-`python-prediction` MUST 按 `deviceNo` 隔离支持增量更新的模型。首训样本 MUST 为该宝宝去掉预约后按发生时刻最近最多 1000 条非预约历史，MUST 混合各事件，MUST NOT 按预测桶切开训练。预约 MUST NOT 进入学习样本。样本 MUST 从该宝宝 ML Redis 窗读取。`infer`/`train`/`status`/`deliver` MUST NOT 直写 Go Redis。`deliver` 在学习与推理成功后 MUST 返回预测 JSON。非预约合计不足 30 条时 MUST NOT 首训。
+`python-prediction` MUST 按 `deviceNo` 隔离支持增量更新的模型。首训样本 MUST 为该宝宝去掉预约后按发生时刻最近最多 1000 条非预约历史，MUST 混合各事件，MUST NOT 按预测桶切开训练。预约 MUST NOT 进入学习样本。样本 MUST 从该宝宝 ML Redis 窗读取。`infer`/`train`/`status`/`deliver` MUST NOT 直写 Go Redis。`deliver` 在学习与推理成功后 MUST 返回预测 JSON。非预约合计不足 30 条时 MUST NOT 首训。首训、增量学习与重建 MUST 使用全部混合非预约样本，MUST NOT 只保留夜间记录。
 
 #### Scenario: 满 30 条用最多 100 条首训
 
@@ -387,9 +387,15 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 - **THEN** 首训 MUST 使用这些混合记录
 - **AND** MUST NOT 先拆成互不可见的预测桶再分别训练
 
+#### Scenario: 白天记录仍进入学习
+
+- **WHEN** 最近非预约同时含白天小睡、白天喂养与夜间长睡
+- **THEN** 首训与增量学习 MUST 仍使用这些白天记录
+- **AND** MUST NOT 只把 20:00 至次日 6:00 开始的记录留给模型
+
 ### Requirement: 时刻头 SHALL 直接学习下一次完整时刻
 
-按宝宝在线学习 MUST 让时刻头直接学习该桶下一次真实发生的完整时刻。内部标签与推理 MUST 使用相对编码，出口 `nextAt` MUST 还原为与历史 `startTime` 相同的 unix 秒。系统 MUST NOT 再以间隔作为时刻头标签，MUST NOT 用上次发生时刻加间隔得到 `nextAt`。推理特征 MUST 包含当前时刻。用量头与用时头 MUST 仍直接学习该次用量或用时。1 小时超时 MUST NOT 进入模型。
+按宝宝在线学习 MUST 让时刻头直接学习该桶下一次真实发生的完整时刻。内部标签与推理 MUST 使用相对编码，出口 `nextAt` MUST 还原为与历史 `startTime` 相同的 unix 秒。系统 MUST NOT 再以间隔作为时刻头标签，MUST NOT 用上次发生时刻加间隔得到 `nextAt`。推理特征 MUST 包含当前时刻，MUST 包含夜间维额外特征。用量头与用时头 MUST 仍直接学习该次用量或用时，并 MUST 使用与时刻头相同的夜间维特征。1 小时超时 MUST NOT 进入模型。
 
 #### Scenario: 出口是完整时刻秒
 
@@ -402,6 +408,12 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 - **WHEN** 同一宝宝历史未变，仅查询时刻从上午变到下午后再次推理
 - **THEN** 时刻头 MUST 能使用当前时刻作为特征
 - **AND** MUST NOT 在两次查询里被规定必须给出同一个尚未发生的旧点
+
+#### Scenario: 推理看见夜间维特征
+
+- **WHEN** 该宝宝已有夜间开始的长睡，随后白天又记下小睡并再次推理
+- **THEN** 时刻头与用时头 MUST 能使用该夜间长睡的开始钟点与用时
+- **AND** MUST NOT 仅因白天记录已超过混合回看条数就把该夜间长睡从特征中丢掉
 
 ### Requirement: Python 推理 SHALL 只返回当前之后的预测 JSON
 
@@ -439,7 +451,7 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 
 ### Requirement: Go SHALL 按 1 小时裁定 nextAt 并写回 Pro 键
 
-Go MUST 作为 Pro pending、alerts、activeEtas 与展示快照的唯一写者。写回前 MUST 读取上一份展示，并按桶裁定 `nextAt`：旧猜仍未超过 1 小时则留旧；`now - 旧 nextAt > 3600` 且 Python 给出未来时刻则用新；超过 1 小时且 Python 未给出该桶则省略。无旧猜而 Python 给出未来时刻 MUST 直接用新。该桶自上次写回后已有新的真实发生时，MUST 立即作废旧猜。预约 MUST NOT 套该滚动。`activeEtas.expectEndAt` MUST NOT 套该 1 小时规则。裁定换用新 `nextAt` 时 MUST 把被替换的旧猜记入该桶漏记点，最多保留最近 3 个。关闭推演根 MUST 在写回前去掉。写回成功后 MUST PUBLISH `app:predict:pro:notify`。
+Go MUST 作为 Pro pending、alerts、activeEtas 与展示快照的唯一写者。写回前 MUST 读取上一份展示，并按桶裁定 `nextAt`：旧猜仍未超过 1 小时则留旧；`now - 旧 nextAt > 3600` 且 Python 给出未来时刻则用新；超过 1 小时且 Python 未给出该桶则省略。无旧猜而 Python 给出未来时刻 MUST 直接用新。该桶自上次写回后已有新的真实发生时，MUST 立即作废旧猜。预约 MUST NOT 套该滚动。`activeEtas.expectEndAt` MUST NOT 套该 1 小时规则。裁定换用新 `nextAt` 时 MUST 把被替换的旧猜记入该桶漏记点，最多保留最近 3 个。关闭推演根 MUST NOT 仅因开关从展示快照去掉。写回成功后 MUST PUBLISH `app:predict:pro:notify`。
 
 #### Scenario: 未满 1 小时留旧猜
 
@@ -459,6 +471,12 @@ Go MUST 作为 Pro pending、alerts、activeEtas 与展示快照的唯一写者�
 - **THEN** MUST NOT 再因 1 小时宽限保留旧 `nextAt`
 - **AND** 该桶漏记点 MUST 清空
 
+#### Scenario: 关闭根仍进入展示裁定
+
+- **WHEN** 某根推演已关闭，且该根下已发生桶仍有未来正 `nextAt`
+- **THEN** 写回后的展示 `events` MUST 仍可含该桶正 `nextAt`
+- **AND** MUST NOT 仅因该根关闭而跳过该桶的 1 小时裁定
+
 ### Requirement: 刷新 Pro 快照 SHALL 先回旧展示再异步写回
 
 `GET` Pro 快照时，Go MUST 先返回当前 Redis 展示。随后 MUST 异步向 Python 取当前预测，按 1 小时规则裁定并写回，再经 SSE 通知前端。没人打开 App 且无 CUD、关推演、ensure 或切轨时，系统 MUST NOT 仅因满 1 小时主动重算。
@@ -476,7 +494,7 @@ Go MUST 作为 Pro pending、alerts、activeEtas 与展示快照的唯一写者�
 
 ### Requirement: Pro 出口 SHALL 覆盖推演开启且模型已给出正时刻的已发生桶
 
-推理成功且模型已就绪时，对 ML 窗内已有真实发生、且所属预测页根卡推演仍开启的今日桶，若模型给出仍晚于当前时刻的正 `nextAt`，系统 MUST 在 Python 预测 JSON 中给出该桶。非合并根 MUST 按子桶分别给出。系统 MUST NOT 因该桶样本少于亲和门槛而省略已算出的正 `nextAt`。模型给不出未来时刻时 MUST 省略该桶，MUST NOT 用该桶间隔中位数、亲和算法或默认间隔补时刻。窗内从未发生的桶 MUST NOT 编造 `nextAt`。
+推理成功且模型已就绪时，对 ML 窗内已有真实发生的非预约桶，若模型给出仍晚于当前时刻的正 `nextAt`，系统 MUST 在 Python 预测 JSON 中给出该桶，MUST NOT 因所属根卡推演关闭而省略。非合并根 MUST 按子桶分别给出。系统 MUST NOT 因该桶样本少于亲和门槛而省略已算出的正 `nextAt`。模型给不出未来时刻时 MUST 省略该桶，MUST NOT 用该桶间隔中位数、亲和算法或默认间隔补时刻。窗内从未发生的桶 MUST NOT 编造 `nextAt`。
 
 #### Scenario: 开启且已发生的桶进入 Pro 结果
 
@@ -495,26 +513,40 @@ Go MUST 作为 Pro pending、alerts、activeEtas 与展示快照的唯一写者�
 - **THEN** 系统 MUST 省略该桶
 - **AND** MUST NOT 用中位数、亲和或默认间隔写入该桶 `nextAt`
 
+#### Scenario: 关闭根仍进入 Python JSON
+
+- **WHEN** 某非预约桶在 ML 窗内已有真实发生，所属根卡推演已关闭，且模型给出未来正 `nextAt`
+- **THEN** 推理成功后的 JSON `events` MUST 仍含该桶正 `nextAt`
+- **AND** MUST NOT 仅因关闭集合读取失败而省略该桶或让本次推理失败
+
 ### Requirement: 关闭推演的根 SHALL 从 Pro 待办展示与预警拿掉
 
-系统 MUST 按宝宝读取已存的关闭推演根 `eventId` 集合。Go 成功写 Pro 键时，MUST 从 pending、展示 `events` 与 `alerts` 中去掉这些根；非合并根 MUST 同时去掉其全部子桶。关闭的预约根 MUST NOT 再被合并进 Pro pending。学习与推理样本 MUST 仍包含这些根的非预约历史。关闭集合缺失或为空时 MUST 视为全部根推演开启。进行中 `activeEtas` MUST NOT 仅因关推演而删除。
+系统 MUST 按宝宝读取已存的关闭推演根 `eventId` 集合。Go 成功写 Pro 推送待办时，MUST 从 pending 中去掉这些根；非合并根 MUST 同时去掉其全部子桶。关闭的预约根 MUST NOT 再被合并进 Pro pending。展示快照 `events` 与 `alerts` MUST 保留这些根已算出的结果。学习与推理样本 MUST 仍包含这些根的非预约历史。关闭集合缺失、为空、无法解析或读取失败时 MUST 视为全部根推演开启。进行中 `activeEtas` MUST NOT 仅因关推演而删除。
 
 #### Scenario: 关闭非合并根拿掉全部子桶
 
 - **WHEN** 用户关闭营养品根推演且该根下 AD、3D 本可给出正 `nextAt`
-- **THEN** 随后成功写入的 Pro pending 与展示 `events` MUST NOT 含 AD 或 3D
-- **AND** `alerts` MUST NOT 再含这些子桶的告警
+- **THEN** 随后成功写入的 Pro pending MUST NOT 含 AD 或 3D
+- **AND** 展示 `events` MUST 仍可含这些子桶的正 `nextAt`
 
 #### Scenario: 关闭根仍参与学习
 
 - **WHEN** 某根推演已关闭，随后该宝宝新增一条该根下的非预约记录并完成写回
 - **THEN** 系统 MUST 仍用该条做在线学习
-- **AND** 写键结果 MUST 仍不含该关闭根
+- **AND** 写回后的展示 MUST 仍可含该关闭根的裁定结果
+- **AND** Pro pending MUST 仍不含该关闭根
 
 #### Scenario: 重新打开后加回已算出的桶
 
-- **WHEN** 用户重新打开某根推演，且模型对该根下已发生桶给出未来正 `nextAt`
+- **WHEN** 用户重新打开某根推演，且展示快照已含该根下已发生桶的未来正 `nextAt`
 - **THEN** 随后成功写回 MUST 把该桶正 `nextAt` 写回 Pro pending
+- **AND** 展示 MUST NOT 要求先删再算才能再次给出该桶
+
+#### Scenario: 关闭集合读失败按全部开启
+
+- **WHEN** Go 写回时关闭集合 Redis 读取失败，且 Python 已返回可用预测 JSON
+- **THEN** 系统 MUST 视为全部根推演开启并继续写回
+- **AND** MUST NOT 仅因该次读取失败把展示标为失败
 
 ### Requirement: 新增记录 SHALL 逐条在线学习
 
@@ -573,7 +605,7 @@ Go MUST 作为 Pro pending、alerts、activeEtas 与展示快照的唯一写者�
 
 ### Requirement: 学习 SHALL 使用混合历史且出口仍按今日桶
 
-学习 MUST 让模型接触混合事件及其用量、用时，MUST NOT 以亲和钟点权重、月龄半衰期、直方图护栏或漏记追赶作为 Pro 预测规则。推理出口 MUST 仍按今日预测桶：`mergePredict=true` 且有子的根只输出根级正 `nextAt`，MUST NOT 挂 `expectKind`、用量或用时；非合并事件在有把握时 MUST 可带 expect。模型 MUST 能在学习中使用合并根下叶子的用量或用时。某桶无法给出未来正 `nextAt` 时 MUST 省略该桶，MUST NOT 伪造时刻。`nextAt` MUST 由时刻头直接给出的完整时刻还原为 unix 秒。系统 MUST NOT 再按间隔计算 `nextAt`。
+学习 MUST 让模型接触混合事件及其用量、用时，MUST NOT 以亲和钟点权重、月龄半衰期、直方图护栏或漏记追赶作为 Pro 预测规则。推理出口 MUST 仍按今日预测桶：`mergePredict=true` 且有子的根只输出根级正 `nextAt`，MUST NOT 挂 `expectKind`、用量或用时；非合并事件在有把握时 MUST 可带 expect。模型 MUST 能在学习中使用合并根下叶子的用量或用时。某桶无法给出未来正 `nextAt` 时 MUST 省略该桶，MUST NOT 伪造时刻。`nextAt` MUST 由时刻头直接给出的完整时刻还原为 unix 秒。系统 MUST NOT 再按间隔计算 `nextAt`。夜间维 MUST 只作为额外特征，MUST NOT 替代混合历史，MUST NOT 拆成小睡与夜睡两个出口。
 
 #### Scenario: 合并根只出根时刻
 
@@ -597,6 +629,44 @@ Go MUST 作为 Pro pending、alerts、activeEtas 与展示快照的唯一写者�
 - **WHEN** 模型直接给出的 `nextAt` 距当前时刻不足 60 秒但仍晚于当前时刻
 - **THEN** 系统 MUST 按该时刻输出，或在无法给出可用未来时刻时省略该桶
 - **AND** MUST NOT 把该时刻改写成当前之后整 60 秒
+
+#### Scenario: 睡眠出口仍是同一桶
+
+- **WHEN** 同一睡眠桶在白天小睡后与傍晚分别推理成功
+- **THEN** 两次 MUST 仍按该睡眠桶给出正 `nextAt`
+- **AND** MUST NOT 改成分别输出小睡桶与夜睡桶
+
+### Requirement: 推理特征 SHALL 包含夜间维额外特征
+
+系统 MUST 按上海时区把开始时刻落在 20:00（含）至次日 6:00（不含）的非预约记录识别为夜间记录。跨过 6:00 才结束的记录，只要开始时刻属于该窗口，MUST 仍算夜间。夜间维 MUST 至少包含最近 3 次有正用时的夜间记录之开始钟点、用时、与前一次夜间用时记录的间隔，最近一夜是否出现有正用量的夜间记录，以及查询时刻距最近一次夜间用时记录开始已过多久。缺项 MUST 填 0。系统 MUST NOT 因缺少夜间样本拒绝推理。权重 MUST 由在线估计器在训练中学习，推理时 MUST NOT 人工放大夜间特征，MUST NOT 按钟点切换另一套昼夜模型。
+
+#### Scenario: 跨过清晨的长睡仍算夜间
+
+- **WHEN** 一条用时记录上海时区 21:00 开始、次日 8:00 结束
+- **THEN** 该条 MUST 进入夜间维
+- **AND** MUST NOT 仅因结束时刻晚于 6:00 而排除
+
+#### Scenario: 白天小睡不进入夜间睡眠槽
+
+- **WHEN** 一条用时记录上海时区 13:00 开始、15:00 结束
+- **THEN** 该条 MUST NOT 作为夜间用时记录写入夜间维睡眠槽
+- **AND** 该条 MUST 仍可出现在混合回看特征中
+
+#### Scenario: 无夜间样本仍可推理
+
+- **WHEN** 该宝宝窗内尚无夜间开始的用时记录，但模型已就绪
+- **THEN** 推理 MUST 仍可返回今日桶结果
+- **AND** MUST NOT 仅因夜间维为空而失败
+
+### Requirement: 夜间维特征变更后 SHALL 重建旧模型
+
+特征维变化后，系统 MUST 将当前在线模型版本视为新版本。低于该版本的已发布模型 MUST 视为 legacy，MUST NOT 继续用于 Pro 推理。非预约不少于 30 条时，下一次 train、infer 或 deliver MUST 按当时混合窗重建。status MUST 能识别该 legacy 状态。
+
+#### Scenario: 旧版本文件不继续推理
+
+- **WHEN** 磁盘上仍是特征变更前的旧版本模型，且该宝宝非预约不少于 30 条
+- **THEN** 随后 infer 或 deliver MUST 重建为当前版本后再给出预测
+- **AND** MUST NOT 用旧特征维模型直接推理
 
 ### Requirement: 在线学习 SHALL 使用可逐条更新的稳定估计器
 
@@ -678,7 +748,7 @@ Go MUST 作为 Pro pending、alerts、activeEtas 与展示快照的唯一写者�
 
 ### Requirement: 推理结果含结构化节律告警
 
-写回后的 Pro 告警 MUST 能为每个有风险的非预约事件附带结构化告警列表。每条 MUST 含 `level`、`eventId`、`code`、`message`。列表 MUST 可按重要性排序，供客户端展示最重要一条与全文。告警 `code` MUST 仅为节律偏离类，至少可出现 `long_gap` 与 `short_gap`。系统 MUST NOT 产出 `code=overdue`，MUST NOT 因当前时间已晚于 `nextAt` 而写入「已超过预计时刻」类预警。告警 MUST 按 Go 裁定后的展示 `nextAt` 计算。关闭推演根上的告警 MUST 在写键前去掉。
+写回后的 Pro 告警 MUST 能为每个有风险的非预约事件附带结构化告警列表。每条 MUST 含 `level`、`eventId`、`code`、`message`。列表 MUST 可按重要性排序，供客户端展示最重要一条与全文。告警 `code` MUST 仅为节律偏离类，至少可出现 `long_gap` 与 `short_gap`。系统 MUST NOT 产出 `code=overdue`，MUST NOT 因当前时间已晚于 `nextAt` 而写入「已超过预计时刻」类预警。告警 MUST 按 Go 裁定后的展示 `nextAt` 计算。关闭推演根上的告警 MUST 仍可留在展示快照中。
 
 #### Scenario: 多条告警可排序
 
@@ -691,6 +761,12 @@ Go MUST 作为 Pro pending、alerts、activeEtas 与展示快照的唯一写者�
 - **WHEN** 某开启推演桶的裁定后 `nextAt` 已早于当前时间
 - **THEN** Pro `alerts` MUST NOT 含该桶 `code=overdue`
 - **AND** 若同时存在间隔明显偏离，MAY 仍给出 `long_gap` 或 `short_gap`
+
+#### Scenario: 关闭根告警仍留在展示
+
+- **WHEN** 某根推演已关闭，且该根按裁定后展示 `nextAt` 仍构成节律告警
+- **THEN** 展示快照 `alerts` MUST 仍可含该根告警
+- **AND** MUST NOT 仅因关推演而在写键前丢掉该条
 
 ### Requirement: 到期后模型文件可保留
 

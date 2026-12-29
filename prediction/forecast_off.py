@@ -3,7 +3,7 @@
 
 业务说明：
 键与 Go cachekit.PredictForecastOffKey 一致。Python 只 GET。
-键缺失视为全部开启；读取失败视为本次 deliver 写键失败。
+键缺失、无法解析或读取失败都视为全部开启，不得打断推理。
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ class ForecastOffError(RuntimeError):
 
 
 def load_forecast_off_ids(device_no: str) -> Set[int]:
-    """读取关闭根 eventId。miss 或空数组视为全开。"""
+    """读取关闭根 eventId。miss、坏 JSON 或读取失败视为全开。"""
     dn = str(device_no or "").strip()
     if not dn:
         raise ValueError("deviceNo 不能为空")
@@ -31,16 +31,18 @@ def load_forecast_off_ids(device_no: str) -> Set[int]:
     try:
         raw = get_client().get(key)
     except Exception as exc:
-        logger.warning("读取关闭推演集合失败 deviceNoLen=%d err=%s", len(dn), exc)
-        raise ForecastOffError("forecast_off_unreadable") from exc
+        logger.warning("读取关闭推演集合失败，按全部开启 deviceNoLen=%d err=%s", len(dn), exc)
+        return set()
     if raw is None or str(raw).strip() == "":
         return set()
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ForecastOffError("forecast_off_unreadable") from exc
+    except json.JSONDecodeError:
+        logger.warning("关闭推演集合无法解析，按全部开启 deviceNoLen=%d", len(dn))
+        return set()
     if not isinstance(data, list):
-        raise ForecastOffError("forecast_off_unreadable")
+        logger.warning("关闭推演集合不是数组，按全部开启 deviceNoLen=%d", len(dn))
+        return set()
     out: Set[int] = set()
     for item in data:
         try:
