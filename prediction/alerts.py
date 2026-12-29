@@ -22,15 +22,7 @@ def build_alerts(events: List[Dict[str, Any]], now: int | None = None) -> List[D
         title = str(item.get("title") or f"事件{eid}").strip()
         if eid <= 0 or next_at <= 0:
             continue
-        if now_ts > next_at:
-            alerts.append(
-                {
-                    "level": 3,
-                    "eventId": eid,
-                    "code": "overdue",
-                    "message": f"{title}已超过预计时刻",
-                }
-            )
+        # 过期交给预测卡展示，预警只报尚未到期的节律偏离。
         if last_start > 0 and median > 0:
             elapsed = now_ts - last_start
             if elapsed > int(median * 1.5) and now_ts <= next_at:

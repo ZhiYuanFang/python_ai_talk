@@ -14,6 +14,12 @@ from typing import Any, Dict, List, Optional
 
 from prediction.catalog import EventCatalog
 from prediction.device_client import fetch_appointment_next_at
+from prediction.forecast_off import (
+    ForecastOffError,
+    event_forecast_closed,
+    filter_closed_forecast_items,
+    load_forecast_off_ids,
+)
 from prediction.go_clients import notify_after_write, refresh_live_activity
 from prediction.model_store import has_published_model
 from prediction.redis_store import (
@@ -151,11 +157,20 @@ def _strip_merge_expect(items: List[Dict[str, Any]], catalog: EventCatalog) -> N
             item.pop("expectUnit", None)
 
 
-def _merge_appointments(device_no: str, items: List[Dict[str, Any]], catalog: EventCatalog) -> List[Dict[str, Any]]:
+def _merge_appointments(
+    device_no: str,
+    items: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    closed_roots: Optional[set] = None,
+) -> List[Dict[str, Any]]:
     seen = {int(it.get("eventId") or 0) for it in items}
     out = list(items)
+    closed = closed_roots or set()
     for eid in catalog.appointment_ids():
         if eid in seen:
+            continue
+        # 关闭的预约根不再合并进 Pro pending。
+        if event_forecast_closed(eid, closed, catalog):
             continue
         next_at = fetch_appointment_next_at(device_no, eid)
         if next_at <= 0:
@@ -267,6 +282,13 @@ def deliver_device(
         return {"ok": False, "reason": reason or "not_ready"}
 
     catalog = EventCatalog.load()
+    try:
+        closed_roots = load_forecast_off_ids(dn)
+    except ForecastOffError as exc:
+        logger.warning("deliver 读取关闭推演集合失败 deviceNoLen=%d err=%s", len(dn), exc)
+        mark_display(dn, "failed")
+        return {"ok": False, "reason": "forecast_off_unreadable"}
+
     items: List[Dict[str, Any]] = []
     for ev in infer.get("events") or []:
         if isinstance(ev, dict):
@@ -274,7 +296,9 @@ def deliver_device(
             if row:
                 items.append(row)
     _strip_merge_expect(items, catalog)
-    items = _merge_appointments(dn, items, catalog)
+    # 写键前按关闭根过滤；学习与 infer JSON 仍覆盖全量桶。
+    items = filter_closed_forecast_items(items, closed_roots, catalog)
+    items = _merge_appointments(dn, items, catalog, closed_roots)
 
     if items:
         set_json(pro_pending_key(dn), items)
@@ -285,10 +309,13 @@ def deliver_device(
     for a in infer.get("alerts") or []:
         if not isinstance(a, dict):
             continue
+        eid = int(a.get("eventId") or 0)
+        if event_forecast_closed(eid, closed_roots, catalog):
+            continue
         alerts.append(
             {
                 "level": int(a.get("level") or 0),
-                "eventId": int(a.get("eventId") or 0),
+                "eventId": eid,
                 "code": str(a.get("code") or ""),
                 "message": str(a.get("message") or ""),
             }
