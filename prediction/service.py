@@ -4,7 +4,7 @@
 业务说明：
 首训须宝宝非预约合计不少于 30 条，样本为 ML 窗内最近最多 1000 条混合非预约。
 新增用通知载荷逐条 partial_fit；改删与补记按窗内近 1000 条重建。
-推理出口仍按今日桶。infer 不写 Redis；deliver 路径才写 Pro 键。不走亲和回落。
+推理出口仍按今日桶。infer 与 deliver 都只返回 JSON，不写 Pro 键。不走亲和回落。
 只读 status 返回当下门槛进度、学习健康与运维中文说明。
 """
 
@@ -174,7 +174,7 @@ def _inspect_disk(device_no: str) -> Dict[str, Any]:
     last_id = int(model.get("lastHistoryId") or meta.get("lastLearnedHistoryId") or 0)
     last_start = int(model.get("lastStartTime") or meta.get("lastLearnedStartTime") or 0)
     health = {
-        "intervalUpdates": _head_updates(model, "interval"),
+        "intervalUpdates": _head_updates(model, "nextAt"),
         "durationUpdates": _head_updates(model, "duration"),
         "amountUpdates": _head_updates(model, "amount"),
         "lastLearnedHistoryId": last_id,
@@ -343,6 +343,12 @@ def _decorate_item(
     if eid <= 0 or next_at <= 0:
         return None
     out: Dict[str, Any] = {"eventId": eid, "nextAt": next_at}
+    last_start = int(item.get("lastStart") or 0)
+    if last_start > 0:
+        out["lastStart"] = last_start
+    median = int(item.get("medianSec") or 0)
+    if median > 0:
+        out["medianSec"] = median
     title = str(item.get("title") or catalog.title(bucket_id) or "").strip()
     if title:
         out["title"] = title
@@ -493,7 +499,7 @@ def infer_device(
             else:
                 window, count, _wp = fetch_train_window(dn, catalog)
 
-            raw_events = infer_online(model, window, catalog)
+            raw_events = infer_online(model, window, catalog, now=int(time.time()))
             public_events: List[Dict[str, Any]] = []
             for item in raw_events:
                 decorated = _decorate_item(item, catalog, int(item.get("eventId") or 0))

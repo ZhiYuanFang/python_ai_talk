@@ -2,8 +2,8 @@
 prediction 内部训练 / 推理 / 只读状态 / 送达路由
 
 业务说明：
-供 Go 调用。须内部密钥。infer/train/status 不写 Redis。
-deliver 学习推理后权威写入 Pro 键并 PUBLISH。status 不训练、不推理、不写模型。
+供 Go 调用。须内部密钥。infer/train/status/deliver 不写 Redis。
+deliver 学习推理后只返回 JSON。status 不训练、不推理、不写模型。
 """
 
 from typing import Optional
@@ -128,7 +128,7 @@ def internal_infer(body: InferBody, _: None = Depends(require_internal_secret)):
         raise HTTPException(status_code=502, detail=f"推理失败: {exc}") from exc
 
 
-@router.post("/deliver", summary="学习推理并权威写入 Pro Redis")
+@router.post("/deliver", summary="学习推理并返回预测 JSON")
 def internal_deliver(body: DeliverBody, _: None = Depends(require_internal_secret)):
     try:
         return deliver_device(

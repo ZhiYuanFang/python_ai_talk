@@ -75,7 +75,7 @@ FIRST_TRAIN_WINDOW = 1000
 # 混合特征回看条数
 FEATURE_LOOKBACK = 8
 LIST_PAGE_SIZE = 100
-MODEL_VERSION = 4
+MODEL_VERSION = 5
 # 兼容旧引用：门槛仍是 30 条合计，不再表示按桶窗口
 SAMPLE_WINDOW = MIN_NON_APPT
 # 延时插件可表达的最大 delay（毫秒）
