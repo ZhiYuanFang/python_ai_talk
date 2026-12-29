@@ -45,6 +45,26 @@ class DeliverBody(DeviceBody):
         default=0,
         validation_alias=AliasChoices("wxId", "wx_id"),
     )
+    history_id: Optional[int] = Field(
+        default=0,
+        validation_alias=AliasChoices("historyId", "history_id", "id"),
+    )
+    event_id: Optional[int] = Field(
+        default=0,
+        validation_alias=AliasChoices("eventId", "event_id"),
+    )
+    event_number: Optional[float] = Field(
+        default=0,
+        validation_alias=AliasChoices("eventNumber", "event_number"),
+    )
+    start_time: Optional[int] = Field(
+        default=0,
+        validation_alias=AliasChoices("startTime", "start_time"),
+    )
+    end_time: Optional[int] = Field(
+        default=0,
+        validation_alias=AliasChoices("endTime", "end_time"),
+    )
 
 
 class InferBody(DeviceBody):
@@ -116,6 +136,11 @@ def internal_deliver(body: DeliverBody, _: None = Depends(require_internal_secre
             mutation=str(body.mutation or ""),
             created_non_appointment=bool(body.created_non_appointment),
             wx_id=int(body.wx_id or 0),
+            history_id=int(body.history_id or 0),
+            event_id=int(body.event_id or 0),
+            event_number=float(body.event_number or 0),
+            start_time=int(body.start_time or 0),
+            end_time=int(body.end_time or 0),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

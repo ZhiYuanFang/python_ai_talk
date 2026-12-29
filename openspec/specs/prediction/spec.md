@@ -367,13 +367,13 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 
 ### Requirement: python-prediction SHALL 按宝宝在线学习
 
-`python-prediction` MUST 按 `deviceNo` 隔离支持增量更新的模型。首训样本 MUST 为该宝宝去掉预约后按发生时刻最近最多 100 条非预约历史，MUST 混合各事件，MUST NOT 按预测桶切开训练。预约 MUST NOT 进入学习样本。样本 MUST 经 `GET /device/history/api/v2/list` 的 `page`+`pageSize` 拉取。`infer`/`train`/`status` MUST NOT 直写 Go Redis。`deliver` 在学习与推理成功后 MUST 权威写入 Pro Redis 键。非预约合计不足 30 条时 MUST NOT 首训。
+`python-prediction` MUST 按 `deviceNo` 隔离支持增量更新的模型。首训样本 MUST 为该宝宝去掉预约后按发生时刻最近最多 1000 条非预约历史，MUST 混合各事件，MUST NOT 按预测桶切开训练。预约 MUST NOT 进入学习样本。样本 MUST 从该宝宝 ML Redis 窗读取。`infer`/`train`/`status` MUST NOT 直写 Go Redis。`deliver` 在学习与推理成功后 MUST 权威写入 Pro Redis 键。非预约合计不足 30 条时 MUST NOT 首训。
 
 #### Scenario: 满 30 条用最多 100 条首训
 
 - **WHEN** 宝宝非预约合计不少于 30 条且尚无在线模型
-- **THEN** 系统 MUST 用当时最近最多 100 条非预约完成首训
-- **AND** MUST NOT 等待攒满 100 条才首次训练
+- **THEN** 系统 MUST 用当时最近最多 1000 条非预约完成首训
+- **AND** MUST NOT 等待攒满 1000 条才首次训练
 
 #### Scenario: 不足 30 条不首训
 
@@ -405,7 +405,7 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 
 ### Requirement: 新增记录 SHALL 逐条在线学习
 
-已有模型后，每新增一条非预约记录，系统 MUST 对该宝宝模型做增量学习，MUST NOT 再等待新增满 30 条，MUST NOT 因新增路径执行 100 条硬裁而拒绝学习。学习完成后 MUST 立即用更新后的模型推理并返回本次 Pro 预测。预约新增 MUST NOT 触发间隔模型学习。
+已有模型后，每新增一条非预约记录，系统 MUST 对该宝宝模型做增量学习，MUST NOT 再等待新增满 30 条，MUST NOT 因新增路径执行 1000 条硬裁而拒绝学习。学习 MUST 使用 Go 通知中携带的该条记录。推理特征 MUST 可读取当时 ML 窗。学习完成后 MUST 立即用更新后的模型推理并返回本次 Pro 预测。预约新增 MUST NOT 触发间隔模型学习。
 
 #### Scenario: 新增一条立即学习并预测
 
@@ -416,9 +416,9 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 
 #### Scenario: 新增超过 100 条仍继续学习
 
-- **WHEN** 首训后累计新增使见过的非预约记录超过 100 条
+- **WHEN** 首训后累计新增使见过的非预约记录超过 1000 条
 - **THEN** 系统 MUST 继续对新增记录做增量学习
-- **AND** MUST NOT 仅因超过 100 条而停止新增学习
+- **AND** MUST NOT 仅因超过 1000 条而停止新增学习
 
 ### Requirement: 新增学习后 MUST NOT 再启动后台满额重训
 
@@ -439,23 +439,23 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 #### Scenario: 改删仍当次重建
 
 - **WHEN** 用户修改或删除已学习的非预约记录
-- **THEN** 系统 MUST 仍在当次请求内按近 100 条非预约重建并推理
+- **THEN** 系统 MUST 仍在当次请求内按近 1000 条非预约重建并推理
 - **AND** MUST NOT 把该重建改成异步后台任务
 
 ### Requirement: 改删 SHALL 取近 100 条重建
 
-用户手动修改或删除历史，以及补记导致既有窗口语义变化时，系统 MUST 重新拉取去掉预约后按发生时刻最近最多 100 条非预约，重建该宝宝模型，再用重建后的模型推理。重建完成前 MUST NOT 把改删前模型当作本次最终 Pro 预测。
+用户手动修改或删除历史，以及补记导致既有窗口语义变化时，系统 MUST 从 ML Redis 窗读取去掉预约后按发生时刻最近最多 1000 条非预约，重建该宝宝模型，再用重建后的模型推理。重建完成前 MUST NOT 把改删前模型当作本次最终 Pro 预测。系统 MUST NOT 为该次重建翻页拉取 history `v2/list`。
 
 #### Scenario: 修改用量后重建
 
 - **WHEN** 用户把一条已学习的配方奶用量从 120 改为 80
-- **THEN** 系统 MUST 按近 100 条非预约重建模型
+- **THEN** 系统 MUST 按窗内近 1000 条非预约重建模型
 - **AND** MUST 用重建后的模型返回预测
 
 #### Scenario: 删除记录后重建
 
 - **WHEN** 用户删除一条已进入模型的非预约记录
-- **THEN** 系统 MUST 按近 100 条非预约重建模型
+- **THEN** 系统 MUST 按窗内近 1000 条非预约重建模型
 - **AND** MUST NOT 继续把已删记录当作有效学习事实
 
 ### Requirement: 学习 SHALL 使用混合历史且出口仍按今日桶
@@ -523,7 +523,7 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 
 ### Requirement: 旧版 MLP 在线模型 MUST 作废并按近窗重建
 
-盘上 version 3 及更早的模型文件 MUST NOT 再当作可推理的当前在线模型。该宝宝非预约合计不少于 30 条时，下一次 train、infer 或 deliver MUST 按当时最近最多 100 条非预约重建当前版本模型后再给出预测。重建完成前 MUST NOT 继续用旧权重输出 `nextAt` 或 expect。
+盘上 version 3 及更早的模型文件 MUST NOT 再当作可推理的当前在线模型。该宝宝非预约合计不少于 30 条时，下一次 train、infer 或 deliver MUST 按当时最近最多 1000 条非预约重建当前版本模型后再给出预测。重建完成前 MUST NOT 继续用旧权重输出 `nextAt` 或 expect。
 
 #### Scenario: 部署后旧模型触发重建
 
@@ -575,7 +575,7 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 
 ### Requirement: 到期后模型文件可保留
 
-某宝宝全部绑定 wx 均无有效 Pro 时，系统 MUST 停止为新的 Pro 读路径依赖其推理结果，但 MAY 保留该宝宝模型文件以便再次开通。再次开通且最近非预约历史仍不少于 30 条时，若盘上已是当前版本在线模型则 MUST 允许复用；若仍是旧版本模型则 MUST 按当时最近最多 100 条非预约重建。MUST NOT 复用已作废的旧版权重继续推理。
+某宝宝全部绑定 wx 均无有效 Pro 时，系统 MUST 停止为新的 Pro 读路径依赖其推理结果，但 MAY 保留该宝宝模型文件以便再次开通。再次开通且最近非预约历史仍不少于 30 条时，若盘上已是当前版本在线模型则 MUST 允许复用；若仍是旧版本模型则 MUST 按当时最近最多 1000 条非预约重建。MUST NOT 复用已作废的旧版权重继续推理。该宝宝 ML Redis 窗 MUST 在已无有效 Pro 绑定时删除，再次开通时 MUST 重新预热。
 
 #### Scenario: 再开通可复用模型
 
@@ -586,7 +586,7 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 #### Scenario: 再开通时旧模型须重建
 
 - **WHEN** 再次开通时盘上仍是 version 3 或更早的模型，且最近非预约历史不少于 30 条
-- **THEN** 系统 MUST 按当时最近最多 100 条非预约重建当前版本模型
+- **THEN** 系统 MUST 按当时最近最多 1000 条非预约重建当前版本模型
 - **AND** MUST NOT 直接复用旧权重给出 `nextAt`
 
 ### Requirement: 语音来源预测问答 MUST 消费请求中的 wxId
@@ -666,7 +666,7 @@ When `predict_channel=active`, the service MUST load active-eta from Go and matc
 
 ### Requirement: 只读状态 SHALL 返回门槛进度
 
-只读状态 MUST 按当下去掉预约后的非预约条数给出门槛进度。进度 MUST 含当前条数与门槛 30。未满时当前条数 MUST 为实际见到的非预约数；已满时 MUST 至少记为 30。拉历史失败时 MUST NOT 编造条数，且 MUST 标明进度未知。预约记录 MUST NOT 计入门槛。
+只读状态 MUST 按当下去掉预约后的非预约条数给出门槛进度。进度 MUST 含当前条数与门槛 30。未满时当前条数 MUST 为实际见到的非预约数；已满时 MUST 至少记为 30。读取 ML 窗失败时 MUST NOT 编造条数，且 MUST 标明进度未知。预约记录 MUST NOT 计入门槛。计数 MUST NOT 为该次只读查询翻页拉取 history `v2/list`。
 
 #### Scenario: 不足 30 条给出进度
 
@@ -682,7 +682,7 @@ When `predict_channel=active`, the service MUST load active-eta from Go and matc
 
 #### Scenario: 拉史失败不编造条数
 
-- **WHEN** 只读状态在拉历史时失败
+- **WHEN** 只读状态在读取 ML 窗时失败
 - **THEN** 进度 MUST 标明未知
 - **AND** MUST NOT 返回伪造的当前条数
 
@@ -742,3 +742,29 @@ When `predict_channel=active`, the service MUST load active-eta from Go and matc
 - **WHEN** 盘上模型状态可判定，但本次拉历史失败
 - **THEN** 响应 MUST 仍按盘上事实给出 `trained`
 - **AND** 中文说明 MUST 说明门槛进度暂时查不到
+
+### Requirement: 训推史 SHALL 来自按宝宝 ML Redis 窗
+
+`python-prediction` 的首训、重建、推理特征和只读门槛计数 MUST 读取该宝宝 Pro/ML 专用 Redis 窗。窗内 MUST 为去掉预约后按发生时刻最近最多 1000 条非预约。系统 MUST NOT 为这些路径翻页拉取 `GET /device/history/api/v2/list`。窗缺失或不可读时 MUST 返回可识别失败或未就绪，MUST NOT 编造样本。
+
+#### Scenario: 首训从窗取最多 1000 条
+
+- **WHEN** 宝宝非预约不少于 30 条、尚无在线模型，且 ML 窗已预热
+- **THEN** 首训 MUST 使用窗内最近最多 1000 条非预约
+- **AND** MUST NOT 再请求 history `v2/list` 凑样本
+
+#### Scenario: 窗不可读不编造样本
+
+- **WHEN** 训推需要历史但该宝宝 ML 窗缺失或无法解析
+- **THEN** 系统 MUST 返回失败或未就绪
+- **AND** MUST NOT 用空列表假装已经学过
+
+### Requirement: prediction MUST NOT 持久化历史副本
+
+`python-prediction` MUST NOT 把首训或 CUD 后的历史写成进程外持久副本供下次取史。重部署后 MUST 重新从 ML Redis 窗读取。模型文件仍可按宝宝落盘。
+
+#### Scenario: 重部署后仍从窗取史
+
+- **WHEN** prediction 进程或容器重建后再次对该宝宝训推
+- **THEN** 样本 MUST 来自当时的 ML Redis 窗
+- **AND** MUST NOT 依赖本机残留的历史缓存文件

@@ -2,8 +2,8 @@
 按宝宝在线学习 / 推理编排
 
 业务说明：
-首训须宝宝非预约合计不少于 30 条，样本为最近最多 100 条混合非预约。
-新增逐条 partial_fit；改删与补记按近 100 条重建。
+首训须宝宝非预约合计不少于 30 条，样本为 ML 窗内最近最多 1000 条混合非预约。
+新增用通知载荷逐条 partial_fit；改删与补记按窗内近 1000 条重建。
 推理出口仍按今日桶。infer 不写 Redis；deliver 路径才写 Pro 键。不走亲和回落。
 只读 status 返回当下门槛进度、学习健康与运维中文说明。
 """
@@ -28,6 +28,7 @@ from prediction.model_store import (
     publish_model,
     save_meta,
 )
+from prediction.ml_window import MlWindowError
 from prediction.samples import (
     _end_time,
     _event_id,
@@ -36,7 +37,7 @@ from prediction.samples import (
     _start_time,
     count_non_appointment_gate,
     fetch_train_window,
-    fetch_unseen_non_appointment,
+    is_non_appointment_row,
     sample_digest,
     sort_mixed_oldest_first,
 )
@@ -286,7 +287,16 @@ def train_device(device_no: str) -> Dict[str, Any]:
     if not dn:
         raise ValueError("deviceNo 不能为空")
     catalog = EventCatalog.load()
-    gate, _pages = count_non_appointment_gate(dn, catalog)
+    try:
+        gate, _pages = count_non_appointment_gate(dn, catalog)
+    except MlWindowError:
+        return {
+            "ready": False,
+            "trained": False,
+            "reason": "ml_window_missing",
+            "sampleCount": 0,
+            "samples": [],
+        }
     if gate < MIN_NON_APPT:
         return {
             "ready": False,
@@ -295,8 +305,17 @@ def train_device(device_no: str) -> Dict[str, Any]:
             "sampleCount": gate,
             "samples": [],
         }
-    with device_lock(dn):
-        model, window, count = _rebuild(dn, catalog)
+    try:
+        with device_lock(dn):
+            model, window, count = _rebuild(dn, catalog)
+    except MlWindowError:
+        return {
+            "ready": False,
+            "trained": False,
+            "reason": "ml_window_missing",
+            "sampleCount": 0,
+            "samples": [],
+        }
     if model is None:
         return {
             "ready": False,
@@ -407,11 +426,12 @@ def infer_device(
     device_no: str,
     created_non_appointment: bool = False,
     mutation: Optional[str] = None,
+    created_record: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     按 mutation 学习后推理。
 
-    none 只推理；create 增量学习；rebuild 近 100 条重建。
+    none 只推理；create 用通知载荷增量学习；rebuild 按窗内近 1000 条重建。
     无当前版本模型且满 30 条时先首训。
     """
     dn = str(device_no or "").strip()
@@ -419,62 +439,76 @@ def infer_device(
         raise ValueError("deviceNo 不能为空")
     mut = resolve_mutation(mutation, created_non_appointment)
     catalog = EventCatalog.load()
-    gate, gate_pages = count_non_appointment_gate(dn, catalog)
+    try:
+        gate, gate_pages = count_non_appointment_gate(dn, catalog)
+    except MlWindowError:
+        return _not_ready("ml_window_missing", 0)
     if gate < MIN_NON_APPT:
         return _not_ready("insufficient_samples", gate)
 
     learned = False
-    with device_lock(dn):
-        model = _load_online(dn)
-        meta = load_meta(dn)
-        last_id = int((model or {}).get("lastHistoryId") or meta.get("lastLearnedHistoryId") or 0)
-        last_start = int((model or {}).get("lastStartTime") or meta.get("lastLearnedStartTime") or 0)
+    try:
+        with device_lock(dn):
+            model = _load_online(dn)
+            meta = load_meta(dn)
+            last_id = int((model or {}).get("lastHistoryId") or meta.get("lastLearnedHistoryId") or 0)
+            last_start = int((model or {}).get("lastStartTime") or meta.get("lastLearnedStartTime") or 0)
 
-        if model is None or mut == "rebuild":
-            model, window, count = _rebuild(dn, catalog)
-            learned = model is not None
-            if model is None:
-                return _not_ready("insufficient_samples", count, sample_digest(window))
-        elif mut == "create":
-            unseen, unseen_pages = fetch_unseen_non_appointment(dn, catalog, last_id)
-            backfill = any(_start_time(r) < last_start for r in unseen) if last_start > 0 else False
-            if backfill:
-                logger.info("补记升级为重建 deviceNoLen=%d unseen=%d", len(dn), len(unseen))
+            if model is None or mut == "rebuild":
                 model, window, count = _rebuild(dn, catalog)
                 learned = model is not None
                 if model is None:
                     return _not_ready("insufficient_samples", count, sample_digest(window))
-            elif unseen:
-                window, count, win_pages = fetch_train_window(dn, catalog)
-                model = _learn_unseen(model, window, unseen, catalog)
-                _persist(dn, model)
-                learned = True
-                logger.info(
-                    "增量学习 deviceNoLen=%d unseen=%d unseenPages=%d windowPages=%d",
-                    len(dn),
-                    len(unseen),
-                    unseen_pages,
-                    win_pages,
-                )
+            elif mut == "create":
+                row = created_record
+                if row is None:
+                    return _not_ready("missing_created_row", gate)
+                if not is_non_appointment_row(row, catalog):
+                    window, count, _wp = fetch_train_window(dn, catalog)
+                else:
+                    hid = _history_id(row)
+                    start = _start_time(row)
+                    backfill = last_start > 0 and start > 0 and start < last_start
+                    already = last_id > 0 and hid > 0 and hid <= last_id
+                    if backfill:
+                        logger.info("补记升级为重建 deviceNoLen=%d historyId=%d", len(dn), hid)
+                        model, window, count = _rebuild(dn, catalog)
+                        learned = model is not None
+                        if model is None:
+                            return _not_ready("insufficient_samples", count, sample_digest(window))
+                    elif already:
+                        window, count, _wp = fetch_train_window(dn, catalog)
+                    else:
+                        window, count, _wp = fetch_train_window(dn, catalog)
+                        context = [r for r in window if _history_id(r) != hid]
+                        model = _learn_unseen(model, context, [row], catalog)
+                        _persist(dn, model)
+                        learned = True
+                        logger.info(
+                            "增量学习 deviceNoLen=%d historyId=%d window=%d",
+                            len(dn),
+                            hid,
+                            len(window),
+                        )
             else:
                 window, count, _wp = fetch_train_window(dn, catalog)
-        else:
-            window, count, _wp = fetch_train_window(dn, catalog)
 
-        raw_events = infer_online(model, window, catalog)
-        public_events: List[Dict[str, Any]] = []
-        for item in raw_events:
-            decorated = _decorate_item(item, catalog, int(item.get("eventId") or 0))
-            if decorated:
-                public_events.append(decorated)
-        public_events.sort(key=lambda x: int(x.get("nextAt") or 0))
-        alerts = build_alerts(raw_events)
-        active_etas = _build_active_etas(
-            non_appt=window,
-            events=public_events,
-            catalog=catalog,
-        )
-        digest = sample_digest(window)
+            raw_events = infer_online(model, window, catalog)
+            public_events: List[Dict[str, Any]] = []
+            for item in raw_events:
+                decorated = _decorate_item(item, catalog, int(item.get("eventId") or 0))
+                if decorated:
+                    public_events.append(decorated)
+            public_events.sort(key=lambda x: int(x.get("nextAt") or 0))
+            alerts = build_alerts(raw_events)
+            active_etas = _build_active_etas(
+                non_appt=window,
+                events=public_events,
+                catalog=catalog,
+            )
+            digest = sample_digest(window)
+    except MlWindowError:
+        return _not_ready("ml_window_missing", 0)
 
     return {
         "ready": True,

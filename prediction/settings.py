@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 def history_service_url() -> str:
-    """history-service 同网基址，供拉取 v2/list 与事件目录。"""
+    """history-service 同网基址，供拉取事件目录。"""
     return str(os.getenv("HISTORY_SERVICE_URL") or "").strip().rstrip("/")
 
 
@@ -71,7 +71,7 @@ def model_dir() -> Path:
 # 开通/首训门槛：宝宝非预约合计
 MIN_NON_APPT = 30
 # 首训与改删重建：最近最多这么多条混合非预约
-FIRST_TRAIN_WINDOW = 100
+FIRST_TRAIN_WINDOW = 1000
 # 混合特征回看条数
 FEATURE_LOOKBACK = 8
 LIST_PAGE_SIZE = 100

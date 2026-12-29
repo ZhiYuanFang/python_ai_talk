@@ -26,6 +26,7 @@ from prediction.redis_store import (
     publish_display,
     set_json,
 )
+from prediction.samples import created_row_from_payload
 from prediction.service import infer_device
 from prediction.settings import MAX_DELAY_MS, lead_seconds
 from prediction.mq_client import publish_delayed
@@ -227,6 +228,11 @@ def deliver_device(
     mutation: str = "",
     created_non_appointment: bool = False,
     wx_id: int = 0,
+    history_id: int = 0,
+    event_id: int = 0,
+    event_number: float = 0,
+    start_time: int = 0,
+    end_time: int = 0,
 ) -> Dict[str, Any]:
     """学习推理并权威写入 Pro 键。"""
     dn = str(device_no or "").strip()
@@ -235,8 +241,22 @@ def deliver_device(
     trained = has_published_model(dn)
     mark_display(dn, "updating" if trained else "training")
     mut = _map_mutation(mutation, created_non_appointment)
+    created_record = None
+    if mut == "create" and created_non_appointment:
+        created_record = created_row_from_payload(
+            history_id=history_id,
+            event_id=event_id,
+            event_number=event_number,
+            start_time=start_time,
+            end_time=end_time,
+        )
     try:
-        infer = infer_device(dn, created_non_appointment=created_non_appointment, mutation=mut)
+        infer = infer_device(
+            dn,
+            created_non_appointment=created_non_appointment,
+            mutation=mut,
+            created_record=created_record,
+        )
     except Exception as exc:
         logger.warning("deliver infer 失败 deviceNoLen=%d err=%s", len(dn), exc)
         mark_display(dn, "failed")
