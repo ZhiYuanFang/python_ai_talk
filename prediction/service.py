@@ -219,7 +219,7 @@ def _ops_reason_message(
             msg = f"{msg}。{unknown_tail}"
         return "unreadable_model", msg
     if disk_reason == "legacy_model":
-        msg = "盘上仍是旧版按桶模型，尚未换成在线模型"
+        msg = "盘上仍是旧版模型，尚未换成当前在线模型"
         if not sample_known:
             msg = f"{msg}。{unknown_tail}"
         return "legacy_model", msg
@@ -281,7 +281,7 @@ def model_status(device_no: str) -> Dict[str, Any]:
 
 
 def train_device(device_no: str) -> Dict[str, Any]:
-    """显式首训或重建：不足 30 条拒绝；成功后发布 version 3 模型。"""
+    """显式首训或重建：不足 30 条拒绝；成功后发布当前版本在线模型。"""
     dn = str(device_no or "").strip()
     if not dn:
         raise ValueError("deviceNo 不能为空")
@@ -412,7 +412,7 @@ def infer_device(
     按 mutation 学习后推理。
 
     none 只推理；create 增量学习；rebuild 近 100 条重建。
-    无 version 3 模型且满 30 条时先首训。
+    无当前版本模型且满 30 条时先首训。
     """
     dn = str(device_no or "").strip()
     if not dn:

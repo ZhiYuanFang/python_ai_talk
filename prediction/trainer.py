@@ -2,7 +2,8 @@
 按宝宝在线学习混合历史
 
 业务说明：
-一宝宝一份 MLP，间隔头与用量/用时头共用混合特征。
+一宝宝一份 SGD 在线回归，间隔头与用量/用时头共用混合特征。
+间隔与用时按小时学习，推理再乘回秒；用量保持 ml。
 特征含最近事件的 id、用量、用时，预测桶只作为查询与出口，不切开训练。
 禁止调用亲和算法，禁止 torch。
 """
@@ -14,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from sklearn.neural_network import MLPRegressor
+from sklearn.linear_model import SGDRegressor
 
 from prediction.catalog import EventCatalog
 from prediction.samples import (
@@ -33,6 +34,9 @@ logger = logging.getLogger(__name__)
 # 固定东八区，避免 Windows 缺 tzdata 时 ZoneInfo 失败
 _SHANGHAI = timezone(timedelta(hours=8))
 _SLOT = 7
+# 间隔/用时标签按小时学习，出口仍用秒
+_HOUR_SCALE = 3600.0
+_AMOUNT_SCALE = 1.0
 
 
 def _hour_weekday(ts: int) -> Tuple[float, float]:
@@ -50,28 +54,27 @@ def _duration_sec(row: Dict[str, Any]) -> float:
     return float(end - start)
 
 
-def _new_regressor() -> MLPRegressor:
-    return MLPRegressor(
-        hidden_layer_sizes=(32,),
-        activation="relu",
-        solver="adam",
-        learning_rate_init=0.001,
-        max_iter=200,
+def _new_regressor() -> SGDRegressor:
+    return SGDRegressor(
+        loss="squared_error",
+        penalty="l2",
+        alpha=0.0001,
+        learning_rate="invscaling",
+        eta0=0.01,
         random_state=0,
-        warm_start=True,
     )
 
 
-def _empty_head() -> Dict[str, Any]:
-    return {"regressor": _new_regressor(), "fitted": False, "n": 0}
+def _empty_head(scale: float) -> Dict[str, Any]:
+    return {"regressor": _new_regressor(), "fitted": False, "n": 0, "scale": float(scale)}
 
 
 def new_online_model() -> Dict[str, Any]:
     return {
         "version": MODEL_VERSION,
-        "interval": _empty_head(),
-        "duration": _empty_head(),
-        "amount": _empty_head(),
+        "interval": _empty_head(_HOUR_SCALE),
+        "duration": _empty_head(_HOUR_SCALE),
+        "amount": _empty_head(_AMOUNT_SCALE),
         "lastStartByBucket": {},
         "bucketGaps": {},
         "lastHistoryId": 0,
@@ -81,7 +84,7 @@ def new_online_model() -> Dict[str, Any]:
 
 
 def is_online_model(model: Any) -> bool:
-    return isinstance(model, dict) and int(model.get("version") or 0) >= MODEL_VERSION
+    return isinstance(model, dict) and int(model.get("version") or 0) == int(MODEL_VERSION)
 
 
 def _slot_features(row: Optional[Dict[str, Any]], prev_start: int, catalog: EventCatalog) -> List[float]:
@@ -130,14 +133,20 @@ def build_features(
     return np.array([feats], dtype=float)
 
 
-def _fit_head(head: Dict[str, Any], x: np.ndarray, y: float, *, first: bool) -> None:
-    model: MLPRegressor = head["regressor"]
-    yy = np.array([float(y)], dtype=float)
+def _head_scale(head: Dict[str, Any]) -> float:
     try:
-        if first or not head.get("fitted"):
-            model.partial_fit(x, yy)
-        else:
-            model.partial_fit(x, yy)
+        scale = float(head.get("scale") or 1.0)
+    except (TypeError, ValueError):
+        scale = 1.0
+    return scale if scale > 0 else 1.0
+
+
+def _fit_head(head: Dict[str, Any], x: np.ndarray, y: float, *, first: bool) -> None:
+    model: SGDRegressor = head["regressor"]
+    scale = _head_scale(head)
+    yy = np.array([float(y) / scale], dtype=float)
+    try:
+        model.partial_fit(x, yy)
         head["fitted"] = True
         head["n"] = int(head.get("n") or 0) + 1
     except Exception as exc:
@@ -148,7 +157,7 @@ def _predict_head(head: Dict[str, Any], x: np.ndarray) -> Optional[float]:
     if not head.get("fitted"):
         return None
     try:
-        pred = float(head["regressor"].predict(x)[0])
+        pred = float(head["regressor"].predict(x)[0]) * _head_scale(head)
         if pred > 0:
             return pred
     except Exception as exc:
@@ -261,8 +270,8 @@ def infer_online(
         if gap is None:
             continue
         interval_sec = int(round(gap))
-        if interval_sec < 60:
-            interval_sec = 60
+        if interval_sec <= 0:
+            continue
         item: Dict[str, Any] = {
             "eventId": bucket_id,
             "nextAt": last_start + interval_sec,
