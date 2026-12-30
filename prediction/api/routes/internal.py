@@ -80,7 +80,7 @@ class InferBody(DeviceBody):
     mutation: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("mutation", "historyMutation"),
-        description="create=新增增量学习；rebuild=改删/补记重建；none=只读推理",
+        description="create/update/delete=CUD 只推理；rebuild=刷新重训；none=只读推理",
     )
 
 
@@ -113,8 +113,11 @@ def internal_train(body: DeviceBody, _: None = Depends(require_internal_secret))
 def internal_infer(body: InferBody, _: None = Depends(require_internal_secret)):
     try:
         mut = str(body.mutation or "").strip().lower() or None
-        if mut is not None and mut not in ("create", "rebuild", "none"):
-            raise HTTPException(status_code=400, detail="mutation 须为 create、rebuild 或 none")
+        if mut is not None and mut not in ("create", "update", "delete", "rebuild", "none"):
+            raise HTTPException(
+                status_code=400,
+                detail="mutation 须为 create、update、delete、rebuild 或 none",
+            )
         return infer_device(
             body.device_no,
             created_non_appointment=bool(body.created_non_appointment),

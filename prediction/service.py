@@ -3,7 +3,9 @@
 
 业务说明：
 首训须宝宝非预约合计不少于 30 条，样本为 ML 窗内最近最多 1000 条混合非预约。
-新增、改删与补记都按窗内近 1000 条重建后再推理。mutation=none 只推理。
+已有当前版本且维数一致时，CUD 只取窗、用当前模型推理；满 24 小时再异步重训。
+mutation=rebuild 当次近窗重训后再推理。mutation=none 只推理。
+无模型、旧版本或维数不符时仍当次同步重建。
 推理出口按已发生叶子各给一条。infer 与 deliver 都只返回 JSON，不写 Pro 键。不走亲和回落。
 只读 status 返回当下门槛进度、学习健康与运维中文说明。
 """
@@ -11,6 +13,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -18,6 +21,7 @@ import joblib
 
 from prediction.alerts import build_alerts
 from prediction.catalog import EventCatalog
+from prediction.go_clients import notify_retrain_done
 from prediction.model_store import (
     device_lock,
     has_published_model,
@@ -36,11 +40,10 @@ from prediction.samples import (
     _start_time,
     count_non_appointment_gate,
     fetch_train_window,
-    is_non_appointment_row,
     sample_digest,
     sort_mixed_oldest_first,
 )
-from prediction.settings import MIN_NON_APPT
+from prediction.settings import MIN_NON_APPT, RETRAIN_AFTER_SEC
 from prediction.time_units import (
     is_duration_seconds,
     is_unix_seconds,
@@ -50,6 +53,7 @@ from prediction.trainer import (
     fit_online_model,
     infer_online,
     is_online_model,
+    sum_leaf_head_n,
     model_feature_dim_matches,
     model_times_are_seconds,
     predict_leaf_duration,
@@ -73,9 +77,14 @@ def _not_ready(reason: str, sample_count: int, samples: list | None = None) -> D
     }
 
 
+_CUD_MUTATIONS = ("create", "update", "delete")
+_retrain_inflight: Dict[str, bool] = {}
+_retrain_guard = threading.Lock()
+
+
 def resolve_mutation(mutation: Optional[str], created_non_appointment: bool) -> str:
     raw = str(mutation or "").strip().lower()
-    if raw in ("create", "rebuild", "none"):
+    if raw in ("create", "update", "delete", "rebuild", "none"):
         return raw
     if created_non_appointment:
         return "create"
@@ -149,6 +158,59 @@ def _rebuild(device_no: str, catalog: EventCatalog) -> tuple[Optional[Dict[str, 
         pages,
     )
     return model, window, count
+
+
+def _trained_at(device_no: str) -> int:
+    """读取上次成功训练时刻；缺项视为 0。"""
+    meta = load_meta_readonly(device_no)
+    try:
+        return max(0, int(meta.get("trainedAt") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _trained_at_stale(device_no: str) -> bool:
+    """距上次成功训练是否已满 24 小时。"""
+    return (int(time.time()) - _trained_at(device_no)) >= int(RETRAIN_AFTER_SEC)
+
+
+def _run_async_retrain(device_no: str) -> None:
+    """后台近窗重训；成功才回调 voice，失败不得推翻已返回的第一次推理。"""
+    try:
+        catalog = EventCatalog.load()
+        with device_lock(device_no):
+            model, _window, count = _rebuild(device_no, catalog)
+        if model is None:
+            logger.warning(
+                "异步重训未发布 deviceNoLen=%d sampleCount=%d",
+                len(device_no),
+                count,
+            )
+            return
+        logger.info("异步重训完成 deviceNoLen=%d", len(device_no))
+        notify_retrain_done(device_no, True, "")
+    except Exception as exc:
+        logger.warning("异步重训失败 deviceNoLen=%d err=%s", len(device_no), exc)
+    finally:
+        with _retrain_guard:
+            _retrain_inflight.pop(device_no, None)
+
+
+def _schedule_async_retrain(device_no: str) -> bool:
+    """按宝宝单飞启动异步重训；已在飞则视为已启动。"""
+    with _retrain_guard:
+        if _retrain_inflight.get(device_no):
+            return True
+        _retrain_inflight[device_no] = True
+    worker = threading.Thread(
+        target=_run_async_retrain,
+        args=(device_no,),
+        name=f"predict-retrain-{len(device_no)}",
+        daemon=True,
+    )
+    worker.start()
+    logger.info("已启动异步重训 deviceNoLen=%d", len(device_no))
+    return True
 
 
 def _head_updates(model: Dict[str, Any], key: str) -> int:
@@ -242,8 +304,8 @@ def _inspect_disk(device_no: str) -> Dict[str, Any]:
     last_start = int(model.get("lastStartTime") or meta.get("lastLearnedStartTime") or 0)
     health = {
         "intervalUpdates": _head_updates(model, "nextAt"),
-        "durationUpdates": _head_updates(model, "duration"),
-        "amountUpdates": _head_updates(model, "amount"),
+        "durationUpdates": sum_leaf_head_n(model, "durationByLeaf"),
+        "amountUpdates": sum_leaf_head_n(model, "amountByLeaf"),
         "lastLearnedHistoryId": last_id,
         "lastLearnedStartTime": last_start,
     }
@@ -505,10 +567,10 @@ def infer_device(
     created_record: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    按 mutation 学习后推理。
+    按 mutation 取窗后推理。
 
-    none 只推理；create / rebuild 都按窗内近 1000 条重建后再推理。
-    无当前版本模型且满 30 条时先首训。
+    当前模型可用且维数一致时，CUD 与 none 只推理；rebuild 当次近窗重训。
+    无当前版本模型、旧版本或维数不符且满 30 条时先同步重建。
     """
     dn = str(device_no or "").strip()
     if not dn:
@@ -523,48 +585,60 @@ def infer_device(
         return _not_ready("insufficient_samples", gate)
 
     learned = False
+    used_current_model = False
     try:
-        with device_lock(dn):
-            model = _load_online(dn)
-            if model is not None:
-                probe_window, _probe_count, _probe_pages = fetch_train_window(dn, catalog)
-                model = _reject_if_dim_mismatch(model, catalog, probe_window, dn)
+        if mut == "create" and created_record is None:
+            return _not_ready("missing_created_row", gate)
 
-            if mut == "create" and created_record is None:
-                return _not_ready("missing_created_row", gate)
-            create_learn = (
-                mut == "create"
-                and created_record is not None
-                and is_non_appointment_row(created_record, catalog)
-            )
-            # none 只推理；CUD 与无当前版本模型时当次近窗重建。
-            if model is None or mut == "rebuild" or create_learn:
-                model, window, count = _rebuild(dn, catalog)
-                learned = model is not None
-                if model is None:
-                    return _not_ready("insufficient_samples", count, sample_digest(window))
-            else:
-                window, count, _wp = fetch_train_window(dn, catalog)
+        model = _load_online(dn)
+        if model is not None:
+            probe_window, _probe_count, _probe_pages = fetch_train_window(dn, catalog)
+            model = _reject_if_dim_mismatch(model, catalog, probe_window, dn)
 
-            # 推理 JSON 含关闭根；推演开关只影响 Go 推送过滤与前端卡面。
-            query_at = int(time.time())
-            raw_events = infer_online(model, window, catalog, now=query_at)
-            public_events: List[Dict[str, Any]] = []
-            for item in raw_events:
-                decorated = _decorate_item(item, catalog, int(item.get("eventId") or 0))
-                if decorated:
-                    public_events.append(decorated)
-            public_events.sort(key=lambda x: int(x.get("nextAt") or 0))
-            alerts = build_alerts(raw_events)
-            active_etas = _build_active_etas(
-                non_appt=window,
-                model=model,
-                catalog=catalog,
-                query_at=query_at,
-            )
-            digest = sample_digest(window)
+        # 刷新重训、无模型或维数闸必须占重建锁；CUD 只推理不占锁，避免被异步重训堵住。
+        need_sync_rebuild = model is None or mut == "rebuild"
+        if need_sync_rebuild:
+            with device_lock(dn):
+                model = _load_online(dn)
+                if model is not None:
+                    probe_window, _probe_count, _probe_pages = fetch_train_window(dn, catalog)
+                    model = _reject_if_dim_mismatch(model, catalog, probe_window, dn)
+                if model is None or mut == "rebuild":
+                    model, window, count = _rebuild(dn, catalog)
+                    learned = model is not None
+                    if model is None:
+                        return _not_ready("insufficient_samples", count, sample_digest(window))
+                else:
+                    window, count, _wp = fetch_train_window(dn, catalog)
+                    used_current_model = True
+        else:
+            window, count, _wp = fetch_train_window(dn, catalog)
+            used_current_model = True
+
+        # 推理 JSON 含关闭根；推演开关只影响 Go 推送过滤与前端卡面。
+        query_at = int(time.time())
+        raw_events = infer_online(model, window, catalog, now=query_at)
+        public_events: List[Dict[str, Any]] = []
+        for item in raw_events:
+            decorated = _decorate_item(item, catalog, int(item.get("eventId") or 0))
+            if decorated:
+                public_events.append(decorated)
+        public_events.sort(key=lambda x: int(x.get("nextAt") or 0))
+        alerts = build_alerts(raw_events)
+        active_etas = _build_active_etas(
+            non_appt=window,
+            model=model,
+            catalog=catalog,
+            query_at=query_at,
+        )
+        digest = sample_digest(window)
     except MlWindowError:
         return _not_ready("ml_window_missing", 0)
+
+    retrain_started = False
+    # 满 24 小时的 CUD 在当次推理完成后才异步重训；刷新重训已更新 trainedAt。
+    if used_current_model and mut in _CUD_MUTATIONS and _trained_at_stale(dn):
+        retrain_started = _schedule_async_retrain(dn)
 
     return {
         "ready": True,
@@ -574,7 +648,7 @@ def infer_device(
         "alerts": alerts,
         "activeEtas": active_etas,
         "samples": digest,
-        "retrainStarted": False,
+        "retrainStarted": retrain_started,
         "learned": learned,
         "mutation": mut,
         "gatePages": gate_pages,

@@ -2,8 +2,10 @@
 按宝宝树模型学习混合历史
 
 业务说明：
-一宝宝一份 HistGradientBoosting 回归，时刻头与用量/用时头共用混合特征。
-CUD 与首训都按当时窗口批量 fit，不再逐条 partial_fit。
+一宝宝一份时刻头；用量头、用时头按叶子分开拟合，标签不再跨叶混尺度。
+各叶用量、用时头仍使用同一套混合特征，能看见其它叶子最近已完成量。
+用量、用时样本用该条开始前历史构造特征，不把本条自己的量写入 tape 或钉扎。
+首训、维数闸重建、刷新重训与满 24 小时异步重训按当时窗口批量 fit，不再逐条 partial_fit。
 时刻与用时按小时学习，推理再乘回秒；用量保持 ml。
 时刻头在发生后查询点学习到下一次真实发生的剩余时间，出口还原为 unix 秒。
 特征含最近 32 条混合事件的 id、用量、用时、钟点，以及查询时刻。
@@ -146,8 +148,8 @@ def new_online_model() -> Dict[str, Any]:
     return {
         "version": MODEL_VERSION,
         "nextAt": _empty_head(_HOUR_SCALE),
-        "duration": _empty_head(_HOUR_SCALE),
-        "amount": _empty_head(_AMOUNT_SCALE),
+        "durationByLeaf": {},
+        "amountByLeaf": {},
         "lastStartByBucket": {},
         "bucketGaps": {},
         "lastHistoryId": 0,
@@ -162,7 +164,34 @@ def is_online_model(model: Any) -> bool:
         isinstance(model, dict)
         and int(model.get("version") or 0) == int(MODEL_VERSION)
         and isinstance(model.get("nextAt"), dict)
+        and isinstance(model.get("durationByLeaf"), dict)
+        and isinstance(model.get("amountByLeaf"), dict)
     )
+
+
+def leaf_head(model: Dict[str, Any], kind: str, leaf_id: int) -> Dict[str, Any]:
+    """按叶取用量或用时头；缺项视为未拟合。"""
+    bucket = model.get(kind) if isinstance(model, dict) else None
+    if not isinstance(bucket, dict):
+        return {}
+    head = bucket.get(str(int(leaf_id or 0)))
+    return head if isinstance(head, dict) else {}
+
+
+def sum_leaf_head_n(model: Dict[str, Any], kind: str) -> int:
+    """各叶对应头的样本数之和，供运维计数。"""
+    bucket = model.get(kind) if isinstance(model, dict) else None
+    if not isinstance(bucket, dict):
+        return 0
+    total = 0
+    for head in bucket.values():
+        if not isinstance(head, dict):
+            continue
+        try:
+            total += max(0, int(head.get("n") or 0))
+        except (TypeError, ValueError):
+            continue
+    return total
 
 
 def model_feature_dim_matches(
@@ -394,14 +423,13 @@ def _collect_record(
     history_before: List[Dict[str, Any]],
     row: Dict[str, Any],
     catalog: EventCatalog,
-    dur_x: List[np.ndarray],
-    dur_y: List[float],
-    amt_x: List[np.ndarray],
-    amt_y: List[float],
+    dur_samples: Dict[int, Tuple[List[np.ndarray], List[float]]],
+    amt_samples: Dict[int, Tuple[List[np.ndarray], List[float]]],
 ) -> None:
     """
     收集一条非预约的用量/用时样本，并更新叶子上次发生与观察间隔。
 
+    用量、用时特征只用该条开始前历史，不含本条自己的量。
     时刻头样本改由发生后查询点收集，这里只把相邻发生间隔记入告警用 bucketGaps。
     """
     eid = _event_id(row)
@@ -417,18 +445,20 @@ def _collect_record(
         # 观察间隔只给告警中位，不当作时刻头标签。
         if is_duration_seconds(int(gap)):
             _remember_gap(model, leaf_id, gap)
-    after = hist + [row]
     etype = catalog.event_type(eid)
     dur = _duration_sec(row)
     amt = _event_number(row)
     if dur > 0 and etype != "one":
-        x = build_features(after, catalog, leaf_id, start)
-        dur_x.append(x[0])
-        dur_y.append(dur)
+        # 开始前历史：本条用时尚未完成，不能写进 tape 或钉扎。
+        x = build_features(hist, catalog, leaf_id, start)
+        bucket = dur_samples.setdefault(leaf_id, ([], []))
+        bucket[0].append(x[0])
+        bucket[1].append(dur)
     if amt > 0 and etype not in ("time", "one"):
-        x = build_features(after, catalog, leaf_id, start)
-        amt_x.append(x[0])
-        amt_y.append(amt)
+        x = build_features(hist, catalog, leaf_id, start)
+        bucket = amt_samples.setdefault(leaf_id, ([], []))
+        bucket[0].append(x[0])
+        bucket[1].append(amt)
         unit = _event_unit(row) or catalog.unit(eid)
         if unit:
             model.setdefault("units", {})[str(eid)] = unit
@@ -438,7 +468,7 @@ def _collect_record(
         model["lastHistoryId"] = hid
     if start > int(model.get("lastStartTime") or 0):
         model["lastStartTime"] = start
-    model["featureDim"] = feature_dim(catalog, after)
+    model["featureDim"] = feature_dim(catalog, hist + [row])
 
 
 def fit_online_model(
@@ -451,10 +481,8 @@ def fit_online_model(
     history: List[Dict[str, Any]] = []
     next_x: List[np.ndarray] = []
     next_y: List[float] = []
-    dur_x: List[np.ndarray] = []
-    dur_y: List[float] = []
-    amt_x: List[np.ndarray] = []
-    amt_y: List[float] = []
+    dur_samples: Dict[int, Tuple[List[np.ndarray], List[float]]] = {}
+    amt_samples: Dict[int, Tuple[List[np.ndarray], List[float]]] = {}
     starts_by_leaf = _starts_by_leaf(ordered)
     for row in ordered:
         _collect_record(
@@ -462,10 +490,8 @@ def fit_online_model(
             history,
             row,
             catalog,
-            dur_x,
-            dur_y,
-            amt_x,
-            amt_y,
+            dur_samples,
+            amt_samples,
         )
         history.append(row)
         query_at = _start_time(row)
@@ -479,15 +505,25 @@ def fit_online_model(
             next_y,
         )
     _fit_head_batch(model["nextAt"], next_x, next_y)
-    _fit_head_batch(model["duration"], dur_x, dur_y)
-    _fit_head_batch(model["amount"], amt_x, amt_y)
+    duration_by_leaf: Dict[str, Any] = {}
+    for leaf_id, (xs, ys) in dur_samples.items():
+        head = _empty_head(_HOUR_SCALE)
+        _fit_head_batch(head, xs, ys)
+        duration_by_leaf[str(leaf_id)] = head
+    amount_by_leaf: Dict[str, Any] = {}
+    for leaf_id, (xs, ys) in amt_samples.items():
+        head = _empty_head(_AMOUNT_SCALE)
+        _fit_head_batch(head, xs, ys)
+        amount_by_leaf[str(leaf_id)] = head
+    model["durationByLeaf"] = duration_by_leaf
+    model["amountByLeaf"] = amount_by_leaf
     model["featureDim"] = feature_dim(catalog, history)
     logger.info(
         "首训/重建完成 n=%d nextAtN=%d durationN=%d amountN=%d lastId=%d",
         len(ordered),
         int(model["nextAt"].get("n") or 0),
-        int(model["duration"].get("n") or 0),
-        int(model["amount"].get("n") or 0),
+        sum_leaf_head_n(model, "durationByLeaf"),
+        sum_leaf_head_n(model, "amountByLeaf"),
         int(model.get("lastHistoryId") or 0),
     )
     return model
@@ -512,13 +548,13 @@ def _attach_expect(
     etype = catalog.event_type(leaf_id)
     x_leaf = build_features(ordered, catalog, leaf_id, query_at)
     if etype == "time" or (etype != "number" and etype != "one"):
-        dur = _predict_head(model.get("duration") or {}, x_leaf)
+        dur = _predict_head(leaf_head(model, "durationByLeaf", leaf_id), x_leaf)
         dur_sec = int(round(dur)) if dur and dur > 0 else 0
         if dur_sec > 0 and etype != "one" and is_duration_seconds(dur_sec):
             item["expectKind"] = "duration"
             item["expectDurationSec"] = dur_sec
     if "expectKind" not in item and etype != "time" and etype != "one":
-        amt = _predict_head(model.get("amount") or {}, x_leaf)
+        amt = _predict_head(leaf_head(model, "amountByLeaf", leaf_id), x_leaf)
         amt_i = round_expect_amount_half_up(amt)
         if amt_i > 0:
             item["expectKind"] = "amount"
@@ -540,7 +576,7 @@ def predict_leaf_duration(
         return 0
     ordered = sort_mixed_oldest_first(rows_newest_first)
     x_leaf = build_features(ordered, catalog, int(leaf_id), int(query_at or 0))
-    dur = _predict_head(model.get("duration") or {}, x_leaf)
+    dur = _predict_head(leaf_head(model, "durationByLeaf", int(leaf_id)), x_leaf)
     dur_sec = int(round(dur)) if dur and dur > 0 else 0
     if dur_sec > 0 and is_duration_seconds(dur_sec):
         return dur_sec

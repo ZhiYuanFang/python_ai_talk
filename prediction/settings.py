@@ -72,11 +72,13 @@ def model_dir() -> Path:
 MIN_NON_APPT = 30
 # 首训与改删重建：最近最多这么多条混合非预约
 FIRST_TRAIN_WINDOW = 1000
+# 距上次成功训练满这么多秒后，CUD 当次推理返回再异步重训
+RETRAIN_AFTER_SEC = 86400
 # 混合特征历史槽条数：容量上限，不是昼夜规则
 FEATURE_TAPE = 32
 LIST_PAGE_SIZE = 100
-# 时刻头改发生后查询点后作废 version 9；仅当前版本可推理
-MODEL_VERSION = 10
+# 用量/用时按叶分头后作废 version 10；仅当前版本可推理
+MODEL_VERSION = 11
 # 兼容旧引用：门槛仍是 30 条合计，不再表示按桶窗口
 SAMPLE_WINDOW = MIN_NON_APPT
 # 延时插件可表达的最大 delay（毫秒）

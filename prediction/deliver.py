@@ -2,7 +2,8 @@
 Pro 学习送达：只返回预测 JSON
 
 业务说明：
-infer 与 deliver 都可学习，成功只返回原料 JSON。
+infer 与 deliver 都可取窗推理，成功只返回原料 JSON。
+CUD 在当前模型可用时不再当次重建；rebuild 才近窗重训。
 写 Pro Redis、1 小时裁定、PUBLISH 由 Go 完成。
 """
 
@@ -19,11 +20,12 @@ logger = logging.getLogger(__name__)
 
 def _map_mutation(mutation: str, created_non_appointment: bool) -> str:
     raw = str(mutation or "").strip().lower()
-    if raw in ("update", "delete", "rebuild"):
-        return "rebuild"
-    if raw in ("create",):
-        return "create" if created_non_appointment else "none"
-    if raw in ("ensure", "switch", "none"):
+    # CUD 保持原语义：有模型时只取窗推理；rebuild 才是刷新重训。
+    if raw in ("update", "delete", "rebuild", "create"):
+        if raw == "create" and not created_non_appointment:
+            return "none"
+        return raw
+    if raw in ("ensure", "switch", "none", "retrain"):
         return "none"
     if created_non_appointment:
         return "create"
