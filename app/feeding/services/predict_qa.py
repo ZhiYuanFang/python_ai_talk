@@ -244,24 +244,31 @@ def match_imminent_item(
     now: Optional[datetime] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    取 imminent 整条：先 eventId（叶/根），未命中且所指为根时再按 parentEventName。
+    取 imminent 整条：根话语匹配根 eventId；子话语匹配子 eventId 或根条目 leafEventId。
 
     业务说明：
-    非合并子 pending 的 eventId 是子；用户说根名时 eventId 对不上，
-    用目录根权威 name 对齐 parentEventName（仅根话语启用，避免叶子 miss 误命中兄弟）。
-    多条时与 nextAt 选择相同。忽略 expectLeafTitle。
+    Pro pending 按根给出，有子时另带 leafEventId。问根命中根 eventId；
+    问子只命中该根条目的 leafEventId，避免胜出子换成兄弟后误报。
+    未命中且所指为根时再按 parentEventName 反推。多条时与 nextAt 选择相同。
+    忽略 expectLeafTitle。
     """
     if not events:
         return None
     leaf, root = _event_match_ids(event_id, full_events)
     if not leaf and not root:
         return None
+    asking_root = bool(root) and (not leaf or leaf == root)
     matched: List[Dict[str, Any]] = []
     for it in events:
         if not isinstance(it, dict):
             continue
         eid = it.get("eventId") or it.get("event_id")
-        if (leaf and _ids_equal(leaf, eid)) or (root and _ids_equal(root, eid)):
+        win = it.get("leafEventId") or it.get("leaf_event_id")
+        if asking_root:
+            if root and _ids_equal(root, eid):
+                matched.append(it)
+            continue
+        if leaf and (_ids_equal(leaf, eid) or _ids_equal(leaf, win)):
             matched.append(it)
     hit = _pick_imminent_among(matched, now=now)
     if hit is not None:

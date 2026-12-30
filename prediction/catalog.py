@@ -1,11 +1,10 @@
 """
-事件目录与预测出口桶
+事件目录与预测出口
 
 业务说明：
 学习使用混合历史，不按桶切开。
-出口仍对齐 Flutter predictionBucketKeyForEventId：
-根 mergePredict=true 且确有直接子时并入根桶，否则按记录自身事件分桶。
-预约事件不进在线模型。
+Pro 学习与叶子推理按记录自身事件 id，不再按 mergePredict 并桶。
+出口按根汇总。预约事件不进在线模型。
 """
 
 from __future__ import annotations
@@ -63,11 +62,9 @@ class EventCatalog:
     def load(cls) -> "EventCatalog":
         rows = fetch_event_options()
         cat = cls(rows)
-        merge_roots = [eid for eid in cat.by_id if cat.is_merge_root(eid)]
         logger.info(
-            "事件目录已加载 events=%d mergeRoots=%d parentLinks=%d",
+            "事件目录已加载 events=%d parentLinks=%d",
             len(cat.by_id),
-            len(merge_roots),
             sum(len(v) for v in cat.children.values()),
         )
         return cat
@@ -101,29 +98,13 @@ class EventCatalog:
             return False
         return _flag(item, "isAppointment", "is_appointment")
 
-    def is_merge_root(self, event_id: int) -> bool:
-        """根且 mergePredict=true 且确有直接子。"""
-        eid = int(event_id or 0)
-        item = self.get(eid)
-        if not item:
-            return False
-        if self.parent_id(eid) > 0:
-            return False
-        if not _flag(item, "mergePredict", "merge_predict"):
-            return False
-        return self.has_children(eid)
-
     def bucket_key(self, event_id: int) -> int:
-        """合并根→根 id；否则记录自身事件 id。目录缺失时不并桶。"""
+        """Pro 学习身份：记录自身事件 id，不再按 mergePredict 并桶。"""
         eid = int(event_id or 0)
         if eid <= 0:
             return 0
         if eid not in self.by_id:
-            logger.warning("目录缺少事件 id=%d，按自身分桶且不忽略合并配置", eid)
-            return eid
-        root = self.root_id(eid)
-        if self.is_merge_root(root):
-            return root
+            logger.warning("目录缺少事件 id=%d，按自身事件学习", eid)
         return eid
 
     def event_type(self, event_id: int) -> str:

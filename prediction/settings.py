@@ -72,11 +72,11 @@ def model_dir() -> Path:
 MIN_NON_APPT = 30
 # 首训与改删重建：最近最多这么多条混合非预约
 FIRST_TRAIN_WINDOW = 1000
-# 混合特征回看条数
-FEATURE_LOOKBACK = 8
+# 混合特征历史槽条数：容量上限，不是昼夜规则
+FEATURE_TAPE = 32
 LIST_PAGE_SIZE = 100
-# 钉住各叶最近用量/用时后作废 version 7；仅当前版本可推理
-MODEL_VERSION = 8
+# 树模型、去夜间维、按根出口后作废 version 8；仅当前版本可推理
+MODEL_VERSION = 9
 # 兼容旧引用：门槛仍是 30 条合计，不再表示按桶窗口
 SAMPLE_WINDOW = MIN_NON_APPT
 # 延时插件可表达的最大 delay（毫秒）

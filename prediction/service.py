@@ -3,8 +3,8 @@
 
 业务说明：
 首训须宝宝非预约合计不少于 30 条，样本为 ML 窗内最近最多 1000 条混合非预约。
-新增用通知载荷逐条 partial_fit；改删与补记按窗内近 1000 条重建。
-推理出口仍按今日桶。infer 与 deliver 都只返回 JSON，不写 Pro 键。不走亲和回落。
+新增、改删与补记都按窗内近 1000 条重建后再推理。mutation=none 只推理。
+推理出口按根汇总胜出子。infer 与 deliver 都只返回 JSON，不写 Pro 键。不走亲和回落。
 只读 status 返回当下门槛进度、学习健康与运维中文说明。
 """
 
@@ -21,7 +21,6 @@ from prediction.catalog import EventCatalog
 from prediction.model_store import (
     device_lock,
     has_published_model,
-    load_meta,
     load_meta_readonly,
     load_published_model,
     published_model_path_readonly,
@@ -47,9 +46,9 @@ from prediction.trainer import (
     fit_online_model,
     infer_online,
     is_online_model,
-    learn_record,
     model_feature_dim_matches,
     model_times_are_seconds,
+    predict_leaf_duration,
 )
 
 logger = logging.getLogger(__name__)
@@ -429,28 +428,30 @@ def _decorate_item(
     parent = catalog.parent_event_name(bucket_id)
     if parent:
         out["parentEventName"] = parent
-    if not catalog.is_merge_root(bucket_id):
-        kind = str(item.get("expectKind") or "").strip()
-        dur = int(item.get("expectDurationSec") or 0)
-        if kind == "duration" and is_duration_seconds(dur):
-            out["expectKind"] = "duration"
-            out["expectDurationSec"] = dur
-        elif kind == "amount" and float(item.get("expectAmount") or 0) > 0:
-            out["expectKind"] = "amount"
-            out["expectAmount"] = float(item["expectAmount"])
-            unit = str(item.get("expectUnit") or "").strip()
-            if unit:
-                out["expectUnit"] = unit
+    leaf_id = int(item.get("leafEventId") or 0)
+    if leaf_id > 0:
+        out["leafEventId"] = leaf_id
+    kind = str(item.get("expectKind") or "").strip()
+    dur = int(item.get("expectDurationSec") or 0)
+    if kind == "duration" and is_duration_seconds(dur):
+        out["expectKind"] = "duration"
+        out["expectDurationSec"] = dur
+    elif kind == "amount" and float(item.get("expectAmount") or 0) > 0:
+        out["expectKind"] = "amount"
+        out["expectAmount"] = float(item["expectAmount"])
+        unit = str(item.get("expectUnit") or "").strip()
+        if unit:
+            out["expectUnit"] = unit
     return out
 
 
 def _build_active_etas(
     *,
     non_appt: List[Dict[str, Any]],
-    events: List[Dict[str, Any]],
+    model: Dict[str, Any],
     catalog: EventCatalog,
+    query_at: int,
 ) -> List[Dict[str, Any]]:
-    by_event = {int(it.get("eventId") or 0): it for it in events}
     out: List[Dict[str, Any]] = []
     for row in non_appt:
         if _event_number(row) != 0:
@@ -462,8 +463,6 @@ def _build_active_etas(
             continue
         leaf = _event_id(row)
         root = catalog.root_id(leaf)
-        bucket_id = catalog.bucket_key(leaf)
-        merge = catalog.is_merge_root(bucket_id)
         item: Dict[str, Any] = {
             "rootEventId": root if root > 0 else leaf,
             "leafEventId": leaf,
@@ -476,32 +475,12 @@ def _build_active_etas(
         title = catalog.title(leaf) or str(row.get("eventName") or "").strip()
         if title:
             item["title"] = title
-        if not merge:
-            pred = by_event.get(bucket_id) or {}
-            dur = int(pred.get("expectDurationSec") or 0)
-            end_at = start + dur
-            if is_duration_seconds(dur) and is_unix_seconds(end_at):
-                item["expectEndAt"] = end_at
+        dur = predict_leaf_duration(model, non_appt, catalog, leaf, query_at)
+        end_at = start + dur
+        if is_duration_seconds(dur) and is_unix_seconds(end_at):
+            item["expectEndAt"] = end_at
         out.append(item)
     return out
-
-
-def _learn_unseen(
-    model: Dict[str, Any],
-    context_newest_first: List[Dict[str, Any]],
-    unseen_newest_first: List[Dict[str, Any]],
-    catalog: EventCatalog,
-) -> Dict[str, Any]:
-    unseen_ids = {_history_id(r) for r in unseen_newest_first}
-    history = [
-        r
-        for r in sort_mixed_oldest_first(context_newest_first)
-        if _history_id(r) not in unseen_ids
-    ]
-    for row in sort_mixed_oldest_first(unseen_newest_first):
-        learn_record(model, history, row, catalog)
-        history.append(row)
-    return model
 
 
 def infer_device(
@@ -513,7 +492,7 @@ def infer_device(
     """
     按 mutation 学习后推理。
 
-    none 只推理；create 用通知载荷增量学习；rebuild 按窗内近 1000 条重建。
+    none 只推理；create / rebuild 都按窗内近 1000 条重建后再推理。
     无当前版本模型且满 30 条时先首训。
     """
     dn = str(device_no or "").strip()
@@ -532,54 +511,29 @@ def infer_device(
     try:
         with device_lock(dn):
             model = _load_online(dn)
-            meta = load_meta(dn)
-            last_id = int((model or {}).get("lastHistoryId") or meta.get("lastLearnedHistoryId") or 0)
-            last_start = int((model or {}).get("lastStartTime") or meta.get("lastLearnedStartTime") or 0)
             if model is not None:
                 probe_window, _probe_count, _probe_pages = fetch_train_window(dn, catalog)
                 model = _reject_if_dim_mismatch(model, catalog, probe_window, dn)
 
-            if model is None or mut == "rebuild":
+            if mut == "create" and created_record is None:
+                return _not_ready("missing_created_row", gate)
+            create_learn = (
+                mut == "create"
+                and created_record is not None
+                and is_non_appointment_row(created_record, catalog)
+            )
+            # none 只推理；CUD 与无当前版本模型时当次近窗重建。
+            if model is None or mut == "rebuild" or create_learn:
                 model, window, count = _rebuild(dn, catalog)
                 learned = model is not None
                 if model is None:
                     return _not_ready("insufficient_samples", count, sample_digest(window))
-            elif mut == "create":
-                row = created_record
-                if row is None:
-                    return _not_ready("missing_created_row", gate)
-                if not is_non_appointment_row(row, catalog):
-                    window, count, _wp = fetch_train_window(dn, catalog)
-                else:
-                    hid = _history_id(row)
-                    start = _start_time(row)
-                    backfill = last_start > 0 and start > 0 and start < last_start
-                    already = last_id > 0 and hid > 0 and hid <= last_id
-                    if backfill:
-                        logger.info("补记升级为重建 deviceNoLen=%d historyId=%d", len(dn), hid)
-                        model, window, count = _rebuild(dn, catalog)
-                        learned = model is not None
-                        if model is None:
-                            return _not_ready("insufficient_samples", count, sample_digest(window))
-                    elif already:
-                        window, count, _wp = fetch_train_window(dn, catalog)
-                    else:
-                        window, count, _wp = fetch_train_window(dn, catalog)
-                        context = [r for r in window if _history_id(r) != hid]
-                        model = _learn_unseen(model, context, [row], catalog)
-                        _persist(dn, model)
-                        learned = True
-                        logger.info(
-                            "增量学习 deviceNoLen=%d historyId=%d window=%d",
-                            len(dn),
-                            hid,
-                            len(window),
-                        )
             else:
                 window, count, _wp = fetch_train_window(dn, catalog)
 
             # 推理 JSON 含关闭根；推演开关只影响 Go 推送过滤与前端卡面。
-            raw_events = infer_online(model, window, catalog, now=int(time.time()))
+            query_at = int(time.time())
+            raw_events = infer_online(model, window, catalog, now=query_at)
             public_events: List[Dict[str, Any]] = []
             for item in raw_events:
                 decorated = _decorate_item(item, catalog, int(item.get("eventId") or 0))
@@ -589,8 +543,9 @@ def infer_device(
             alerts = build_alerts(raw_events)
             active_etas = _build_active_etas(
                 non_appt=window,
-                events=public_events,
+                model=model,
                 catalog=catalog,
+                query_at=query_at,
             )
             digest = sample_digest(window)
     except MlWindowError:
