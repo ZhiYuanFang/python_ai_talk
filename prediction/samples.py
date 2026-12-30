@@ -17,16 +17,22 @@ from prediction.catalog import EventCatalog
 from prediction.history_client import _int_field
 from prediction.ml_window import MlWindowError, load_ml_history_window
 from prediction.settings import FIRST_TRAIN_WINDOW, MIN_NON_APPT
+from prediction.time_units import normalize_unix_seconds
 
 logger = logging.getLogger(__name__)
 
 
 def _start_time(row: Dict[str, Any]) -> int:
-    return _int_field(row, "startTime", "start_time")
+    """读取开始时刻并归一为 unix 秒。无法归一视为 0。"""
+    return normalize_unix_seconds(_int_field(row, "startTime", "start_time"))
 
 
 def _end_time(row: Dict[str, Any]) -> int:
-    return _int_field(row, "endTime", "end_time")
+    """读取结束时刻并归一为 unix 秒。0 表示未结束；无法归一视为 0。"""
+    raw = _int_field(row, "endTime", "end_time")
+    if raw <= 0:
+        return 0
+    return normalize_unix_seconds(raw)
 
 
 def _event_id(row: Dict[str, Any]) -> int:
@@ -146,16 +152,20 @@ def created_row_from_payload(
     start_time: int,
     end_time: int,
 ) -> Optional[Dict[str, Any]]:
-    """把 deliver 新增载荷收成学习行。缺关键字段则不可用。"""
-    if int(history_id or 0) <= 0 or int(event_id or 0) <= 0 or int(start_time or 0) <= 0:
+    """把 deliver 新增载荷收成学习行。缺关键字段或时刻无法归一则不可用。"""
+    start = normalize_unix_seconds(start_time)
+    if int(history_id or 0) <= 0 or int(event_id or 0) <= 0 or start <= 0:
         return None
+    end = 0
+    if int(end_time or 0) > 0:
+        end = normalize_unix_seconds(end_time)
     return {
         "id": int(history_id),
         "historyId": int(history_id),
         "eventId": int(event_id),
         "eventNumber": event_number,
-        "startTime": int(start_time),
-        "endTime": int(end_time or 0),
+        "startTime": start,
+        "endTime": end,
     }
 
 

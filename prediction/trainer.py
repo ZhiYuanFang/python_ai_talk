@@ -30,6 +30,7 @@ from prediction.samples import (
     sort_mixed_oldest_first,
 )
 from prediction.settings import FEATURE_LOOKBACK, MODEL_VERSION
+from prediction.time_units import is_duration_seconds, is_unix_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +178,44 @@ def is_online_model(model: Any) -> bool:
     )
 
 
+def normalize_prev_start(raw: Any) -> int:
+    """桶上次发生时刻若已是 unix 秒则沿用，否则视为没有上次。"""
+    try:
+        prev = int(raw or 0)
+    except (TypeError, ValueError):
+        return 0
+    return prev if is_unix_seconds(prev) else 0
+
+
+def model_times_are_seconds(model: Any) -> bool:
+    """盘上模型的最后发生时刻与已存间隔必须是秒级量级。"""
+    if not isinstance(model, dict):
+        return False
+    last_start = int(model.get("lastStartTime") or 0)
+    if last_start > 0 and not is_unix_seconds(last_start):
+        return False
+    last_map = model.get("lastStartByBucket") or {}
+    if isinstance(last_map, dict):
+        for raw in last_map.values():
+            try:
+                prev = int(raw or 0)
+            except (TypeError, ValueError):
+                return False
+            if prev > 0 and not is_unix_seconds(prev):
+                return False
+    gaps = model.get("bucketGaps") or {}
+    if isinstance(gaps, dict):
+        for arr in gaps.values():
+            for raw in list(arr or []):
+                try:
+                    gap = int(round(float(raw)))
+                except (TypeError, ValueError):
+                    return False
+                if gap > 0 and not is_duration_seconds(gap):
+                    return False
+    return True
+
+
 def _slot_features(row: Optional[Dict[str, Any]], prev_start: int, catalog: EventCatalog) -> List[float]:
     if not row:
         return [0.0] * _SLOT
@@ -288,18 +327,20 @@ def learn_record(
     """
     eid = _event_id(row)
     start = _start_time(row)
-    if eid <= 0 or start <= 0:
+    if eid <= 0 or not is_unix_seconds(start):
         return
     bucket_id = catalog.bucket_key(eid)
     last_map = model.setdefault("lastStartByBucket", {})
-    prev = int(last_map.get(str(bucket_id)) or 0)
+    prev = normalize_prev_start(last_map.get(str(bucket_id)))
     hist = list(history_before)
     if prev > 0 and start > prev:
         offset = float(start - prev)
-        # 训练查询锚取上次发生时刻，标签是到下一次真实发生的相对秒。
-        x = build_features(hist, catalog, bucket_id, prev)
-        _fit_head(model["nextAt"], x, offset, first=not model["nextAt"].get("fitted"))
-        _remember_gap(model, bucket_id, offset)
+        # 间隔必须是秒级时长，避免毫秒或爆炸值进入时刻标签。
+        if is_duration_seconds(int(offset)):
+            # 训练查询锚取上次发生时刻，标签是到下一次真实发生的相对秒。
+            x = build_features(hist, catalog, bucket_id, prev)
+            _fit_head(model["nextAt"], x, offset, first=not model["nextAt"].get("fitted"))
+            _remember_gap(model, bucket_id, offset)
     after = hist + [row]
     # 用量/用时按叶子学习，合并根下的叶子量也进入 expect 头；出口阶段再决定是否挂 expect
     etype = catalog.event_type(eid)
@@ -361,6 +402,8 @@ def infer_online(
     import time
 
     query_at = int(now if now is not None else time.time())
+    if not is_unix_seconds(query_at):
+        return []
     ordered = sort_mixed_oldest_first(rows_newest_first)
     last_row_by_bucket: Dict[int, Dict[str, Any]] = {}
     for row in ordered:
@@ -370,7 +413,7 @@ def infer_online(
     events: List[Dict[str, Any]] = []
     for bucket_id, last in last_row_by_bucket.items():
         last_start = _start_time(last)
-        if last_start <= 0:
+        if not is_unix_seconds(last_start):
             continue
         x = build_features(ordered, catalog, bucket_id, query_at)
         offset = _predict_head(model.get("nextAt") or {}, x)
@@ -379,15 +422,18 @@ def infer_online(
         offset_sec = int(round(offset))
         if offset_sec <= 0:
             continue
-        # 出口还原为 unix 秒；必须仍晚于当前查询时刻。
+        # 出口还原为 unix 秒；必须仍晚于当前查询时刻，且与 lastStart 同量级。
         next_at = query_at + offset_sec
-        if next_at <= query_at:
+        if next_at <= query_at or not is_unix_seconds(next_at):
             continue
+        median = _median_gap(model, bucket_id)
+        if median > 0 and not is_duration_seconds(median):
+            median = 0
         item: Dict[str, Any] = {
             "eventId": bucket_id,
             "nextAt": next_at,
             "lastStart": last_start,
-            "medianSec": _median_gap(model, bucket_id) or offset_sec,
+            "medianSec": median or (offset_sec if is_duration_seconds(offset_sec) else 0),
             "source": "online-ml",
         }
         title = catalog.title(bucket_id)
@@ -399,9 +445,10 @@ def infer_online(
             x_leaf = build_features(ordered, catalog, bucket_id, query_at)
             if etype == "time" or (etype != "number" and etype != "one"):
                 dur = _predict_head(model.get("duration") or {}, x_leaf)
-                if dur and dur > 0 and etype != "one":
+                dur_sec = int(round(dur)) if dur and dur > 0 else 0
+                if dur_sec > 0 and etype != "one" and is_duration_seconds(dur_sec):
                     item["expectKind"] = "duration"
-                    item["expectDurationSec"] = max(1, int(round(dur)))
+                    item["expectDurationSec"] = dur_sec
             if "expectKind" not in item and etype != "time" and etype != "one":
                 amt = _predict_head(model.get("amount") or {}, x_leaf)
                 if amt and amt > 0:

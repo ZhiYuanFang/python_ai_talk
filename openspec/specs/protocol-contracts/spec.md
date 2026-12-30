@@ -351,7 +351,7 @@ SHALL NOT 使用模块级可复用 Annotated 类型别名；SHALL NOT 仅用 `de
 
 ### Requirement: prediction 在线学习内部契约
 
-Go 调用 prediction 学习或推理 MUST 携带 `deviceNo`，并 MUST 区分新增、改删/补记与只读推理。成功响应 MUST 含桶级 `eventId` 与正 `nextAt`，`nextAt` MUST 为与 `startTime` 同格式的 unix 秒完整时刻。infer 与 deliver 成功 MUST NOT 由 Python 写 Pro Redis。HTTP 失败时 Go MUST 视为重算失败；CUD 后失败时 Pro Redis MUST 保持空，MUST NOT 用基础轨回填。
+Go 调用 prediction 学习或推理 MUST 携带 `deviceNo`，并 MUST 区分新增、改删/补记与只读推理。成功响应 MUST 含桶级 `eventId` 与正 `nextAt`，`nextAt` MUST 为与 `startTime` 同格式、同量级的 unix 秒完整时刻。`lastStart` 若出现 MUST 同为 unix 秒。infer 与 deliver 成功 MUST NOT 由 Python 写 Pro Redis。HTTP 失败时 Go MUST 视为重算失败；CUD 后失败时 Pro Redis MUST 保持空，MUST NOT 用基础轨回填。
 
 #### Scenario: 新增通知走增量学习
 
@@ -399,6 +399,12 @@ Go 调用 prediction 学习或推理 MUST 携带 `deviceNo`，并 MUST 区分新
 - **WHEN** Go 因关推演向 prediction 取数
 - **THEN** 请求 MUST 使用 `mutation=none`
 - **AND** MUST NOT 把旧权重视为已吸收新的历史记录
+
+#### Scenario: 成功 nextAt 与 startTime 同量级
+
+- **WHEN** infer 或 deliver 成功且某非预约事件带正 `nextAt` 与 `lastStart`
+- **THEN** 二者 MUST 同为与历史 `startTime` 相同量级的 unix 秒
+- **AND** MUST NOT 出现比 `lastStart` 多数个数量级的 `nextAt`
 
 ### Requirement: 内部预测 GET 可选 wxId
 
@@ -472,7 +478,7 @@ Go 调用 `POST /v1/internal/deliver` MUST 携带 `deviceNo` 与内部密钥。�
 
 ### Requirement: Go 写回 Pro 键内部契约
 
-刷新快照、history CUD、关/开推演、ensure 与切到 Pro 需要更新 Pro 数字时，Go MUST 调用 prediction 取得 JSON，再裁定并写入 Pro Redis 键，MUST NOT 再要求 Python 写这些键。成功写回后 Go MUST PUBLISH `app:predict:pro:notify`，载荷 MUST 为裁定后的展示 JSON。CUD 后写回失败时 Pro pending MUST 保持空，MUST NOT 用基础轨回填。关闭集合读取失败 MUST NOT 单独构成写回失败。
+刷新快照、history CUD、关/开推演、ensure 与切到 Pro 需要更新 Pro 数字时，Go MUST 调用 prediction 取得 JSON，再裁定并写入 Pro Redis 键，MUST NOT 再要求 Python 写这些键。写入 pending、展示或叫醒的 `nextAt` MUST 为与当前 unix 秒同一量级。上一份展示中非 unix 秒量级的旧 `nextAt` MUST 立即作废，MUST NOT 套 1 小时留旧。成功写回后 Go MUST PUBLISH `app:predict:pro:notify`，载荷 MUST 为裁定后的展示 JSON。CUD 后写回失败时 Pro pending MUST 保持空，MUST NOT 用基础轨回填。关闭集合读取失败 MUST NOT 单独构成写回失败。
 
 #### Scenario: 刷新后由 Go PUBLISH
 
@@ -491,6 +497,12 @@ Go 调用 `POST /v1/internal/deliver` MUST 携带 `deviceNo` 与内部密钥。�
 - **WHEN** CUD 已清空 Pro imminent，随后 Python 返回可用 JSON，但关闭集合 Redis 读取失败
 - **THEN** Go MUST 按全部根推演开启继续写回 pending 与展示
 - **AND** MUST NOT 仅因该次读取失败让 Pro pending 保持空
+
+#### Scenario: 写回不保留非 unix 秒旧猜
+
+- **WHEN** 上一份展示某机器学习桶 `nextAt` 不是与当前时刻同一量级的 unix 秒，随后写回成功
+- **THEN** 新展示与 pending MUST NOT 再含该非 unix 秒 `nextAt`
+- **AND** MUST NOT 仅因 `now - 旧 nextAt` 仍小于等于 3600 而留下该旧值
 
 ### Requirement: 展示事件可带漏记点契约
 

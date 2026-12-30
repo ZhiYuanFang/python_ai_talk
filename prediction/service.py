@@ -42,11 +42,13 @@ from prediction.samples import (
     sort_mixed_oldest_first,
 )
 from prediction.settings import MIN_NON_APPT
+from prediction.time_units import is_duration_seconds, is_unix_seconds
 from prediction.trainer import (
     fit_online_model,
     infer_online,
     is_online_model,
     learn_record,
+    model_times_are_seconds,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,6 +84,9 @@ def _load_online(device_no: str) -> Optional[Dict[str, Any]]:
     model = load_published_model(device_no)
     if not is_online_model(model):
         logger.info("旧版模型作废，待首训 deviceNoLen=%d", len(device_no))
+        return None
+    if not model_times_are_seconds(model):
+        logger.info("模型时刻或间隔不是秒级量级，待重建 deviceNoLen=%d", len(device_no))
         return None
     return model
 
@@ -171,6 +176,14 @@ def _inspect_disk(device_no: str) -> Dict[str, Any]:
             "version": version,
             "health": health,
         }
+    if not model_times_are_seconds(model):
+        return {
+            "trained": False,
+            "diskReason": "unscaled_model",
+            "trainedAt": trained_at,
+            "version": version,
+            "health": health,
+        }
     last_id = int(model.get("lastHistoryId") or meta.get("lastLearnedHistoryId") or 0)
     last_start = int(model.get("lastStartTime") or meta.get("lastLearnedStartTime") or 0)
     health = {
@@ -224,6 +237,11 @@ def _ops_reason_message(
         if not sample_known:
             msg = f"{msg}。{unknown_tail}"
         return "legacy_model", msg
+    if disk_reason == "unscaled_model":
+        msg = "盘上模型时刻或间隔不是 unix 秒量级，待按当前历史重建"
+        if not sample_known:
+            msg = f"{msg}。{unknown_tail}"
+        return "unscaled_model", msg
     if not trained:
         if not sample_known:
             return disk_reason or "no_model", unknown_tail
@@ -340,14 +358,14 @@ def _decorate_item(
 ) -> Optional[Dict[str, Any]]:
     eid = int(item.get("eventId") or 0)
     next_at = int(item.get("nextAt") or 0)
-    if eid <= 0 or next_at <= 0:
+    if eid <= 0 or not is_unix_seconds(next_at):
         return None
     out: Dict[str, Any] = {"eventId": eid, "nextAt": next_at}
     last_start = int(item.get("lastStart") or 0)
-    if last_start > 0:
+    if is_unix_seconds(last_start):
         out["lastStart"] = last_start
     median = int(item.get("medianSec") or 0)
-    if median > 0:
+    if is_duration_seconds(median):
         out["medianSec"] = median
     title = str(item.get("title") or catalog.title(bucket_id) or "").strip()
     if title:
@@ -357,9 +375,10 @@ def _decorate_item(
         out["parentEventName"] = parent
     if not catalog.is_merge_root(bucket_id):
         kind = str(item.get("expectKind") or "").strip()
-        if kind == "duration" and int(item.get("expectDurationSec") or 0) > 0:
+        dur = int(item.get("expectDurationSec") or 0)
+        if kind == "duration" and is_duration_seconds(dur):
             out["expectKind"] = "duration"
-            out["expectDurationSec"] = int(item["expectDurationSec"])
+            out["expectDurationSec"] = dur
         elif kind == "amount" and float(item.get("expectAmount") or 0) > 0:
             out["expectKind"] = "amount"
             out["expectAmount"] = float(item["expectAmount"])
@@ -383,7 +402,7 @@ def _build_active_etas(
         if _end_time(row) > 0:
             continue
         start = _start_time(row)
-        if start <= 0:
+        if not is_unix_seconds(start):
             continue
         leaf = _event_id(row)
         root = catalog.root_id(leaf)
@@ -404,8 +423,9 @@ def _build_active_etas(
         if not merge:
             pred = by_event.get(bucket_id) or {}
             dur = int(pred.get("expectDurationSec") or 0)
-            if dur > 0:
-                item["expectEndAt"] = start + dur
+            end_at = start + dur
+            if is_duration_seconds(dur) and is_unix_seconds(end_at):
+                item["expectEndAt"] = end_at
         out.append(item)
     return out
 
