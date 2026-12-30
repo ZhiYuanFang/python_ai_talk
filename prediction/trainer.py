@@ -8,6 +8,7 @@
 时刻头学习相对查询锚的下一次完整时刻，出口还原为 unix 秒。
 特征含最近事件的 id、用量、用时，以及查询时刻，预测桶只作为查询与出口，不切开训练。
 夜间维只作额外特征：按上海时区 20:00–6:00 打标，不过滤白天样本，推理时不人工加权。
+各用量、用时叶子最近一次已完成量钉在向量末尾，所有预测桶共用，不因混合回看被挤出而丢失。
 禁止调用亲和算法，禁止 torch。
 """
 
@@ -142,6 +143,68 @@ def _night_features(history_oldest_first: List[Dict[str, Any]], query_at: int) -
     return feats
 
 
+def _is_pin_leaf(eid: int, catalog: EventCatalog) -> bool:
+    """非预约、非合并根，才可能钉最近用量或用时。"""
+    if eid <= 0 or catalog.is_appointment(eid) or catalog.is_merge_root(eid):
+        return False
+    return True
+
+
+def pin_leaf_ids(
+    catalog: EventCatalog,
+    history_oldest_first: List[Dict[str, Any]],
+) -> List[int]:
+    """
+    钉扎叶子：目录里的用量/用时叶，外加窗内实际出现过量的事件。
+
+    按 eventId 升序，保证同一目录与窗口下特征维稳定。
+    """
+    ids = set()
+    for eid in catalog.by_id:
+        if not _is_pin_leaf(eid, catalog):
+            continue
+        if catalog.event_type(eid) in ("number", "time"):
+            ids.add(int(eid))
+    for row in history_oldest_first:
+        eid = _event_id(row)
+        if not _is_pin_leaf(eid, catalog):
+            continue
+        etype = catalog.event_type(eid)
+        if etype == "one":
+            continue
+        if etype in ("number", "time") or _event_number(row) > 0 or _duration_sec(row) > 0:
+            ids.add(eid)
+    return sorted(ids)
+
+
+def _pinned_recent_features(
+    history_oldest_first: List[Dict[str, Any]],
+    catalog: EventCatalog,
+) -> List[float]:
+    """每个钉扎叶子写最近正用量、最近已结束正用时；缺项填 0。"""
+    last_amt: Dict[int, float] = {}
+    last_dur: Dict[int, float] = {}
+    for row in history_oldest_first:
+        eid = _event_id(row)
+        amt = _event_number(row)
+        if amt > 0:
+            last_amt[eid] = float(amt)
+        dur = _duration_sec(row)
+        if dur > 0:
+            last_dur[eid] = float(dur)
+    feats: List[float] = []
+    for eid in pin_leaf_ids(catalog, history_oldest_first):
+        feats.append(float(last_amt.get(eid) or 0.0) / 200.0)
+        feats.append(float(last_dur.get(eid) or 0.0) / 3600.0)
+    return feats
+
+
+def feature_dim(catalog: EventCatalog, history_oldest_first: List[Dict[str, Any]]) -> int:
+    """当前目录与窗口下的特征向量长度。"""
+    dummy = build_features(history_oldest_first, catalog, 1, 0)
+    return int(dummy.shape[1])
+
+
 def _new_regressor() -> SGDRegressor:
     # huber 对长间隔标签更稳，仍支持逐条 partial_fit。
     return SGDRegressor(
@@ -169,6 +232,7 @@ def new_online_model() -> Dict[str, Any]:
         "lastHistoryId": 0,
         "lastStartTime": 0,
         "units": {},
+        "featureDim": 0,
     }
 
 
@@ -178,6 +242,23 @@ def is_online_model(model: Any) -> bool:
         and int(model.get("version") or 0) == int(MODEL_VERSION)
         and isinstance(model.get("nextAt"), dict)
     )
+
+
+def model_feature_dim_matches(
+    model: Any,
+    catalog: EventCatalog,
+    history_oldest_first: List[Dict[str, Any]],
+) -> bool:
+    """盘上特征长度须与当前目录/窗口向量一致。"""
+    if not isinstance(model, dict):
+        return False
+    try:
+        stored = int(model.get("featureDim") or 0)
+    except (TypeError, ValueError):
+        return False
+    if stored <= 0:
+        return False
+    return stored == feature_dim(catalog, history_oldest_first)
 
 
 def normalize_prev_start(raw: Any) -> int:
@@ -242,7 +323,7 @@ def build_features(
     bucket_id: int,
     query_at: int = 0,
 ) -> np.ndarray:
-    """最近 LOOKBACK 条混合事件 + 查询桶 id + 查询时刻 + 夜间维摘要。"""
+    """最近 LOOKBACK 条混合事件 + 查询桶 id + 查询时刻 + 夜间维 + 各叶最近用量用时。"""
     tail = history_oldest_first[-FEATURE_LOOKBACK:]
     pad = FEATURE_LOOKBACK - len(tail)
     feats: List[float] = []
@@ -272,6 +353,8 @@ def build_features(
     feats.append(elapsed / 3600.0)
     # 夜间维只追加，不替换混合回看，也不按夜间过滤样本。
     feats.extend(_night_features(history_oldest_first, q))
+    # 各用量/用时叶最近已完成量再追加，所有预测桶共用。
+    feats.extend(_pinned_recent_features(history_oldest_first, catalog))
     return np.array([feats], dtype=float)
 
 
@@ -363,6 +446,7 @@ def learn_record(
         model["lastHistoryId"] = hid
     if start > int(model.get("lastStartTime") or 0):
         model["lastStartTime"] = start
+    model["featureDim"] = feature_dim(catalog, after)
 
 
 def fit_online_model(
@@ -376,6 +460,7 @@ def fit_online_model(
     for row in ordered:
         learn_record(model, history, row, catalog)
         history.append(row)
+    model["featureDim"] = feature_dim(catalog, history)
     logger.info(
         "首训/重建完成 n=%d nextAtN=%d durationN=%d amountN=%d lastId=%d",
         len(ordered),

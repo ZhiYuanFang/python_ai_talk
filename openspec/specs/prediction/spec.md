@@ -395,7 +395,7 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 
 ### Requirement: 时刻头 SHALL 直接学习下一次完整时刻
 
-按宝宝在线学习 MUST 让时刻头直接学习该桶下一次真实发生的完整时刻。内部标签与推理 MUST 使用相对编码，出口 `nextAt` MUST 还原为与历史 `startTime` 相同的 unix 秒，且 MUST 与该桶 `lastStart`、预约 `nextAt` 同一量级。系统 MUST NOT 再以间隔作为时刻头标签，MUST NOT 用上次发生时刻加间隔得到 `nextAt`。推理特征 MUST 包含当前时刻，MUST 包含夜间维额外特征。用量头与用时头 MUST 仍直接学习该次用量或用时，并 MUST 使用与时刻头相同的夜间维特征。1 小时超时 MUST NOT 进入模型。
+按宝宝在线学习 MUST 让时刻头直接学习该桶下一次真实发生的完整时刻。内部标签与推理 MUST 使用相对编码，出口 `nextAt` MUST 还原为与历史 `startTime` 相同的 unix 秒，且 MUST 与该桶 `lastStart`、预约 `nextAt` 同一量级。系统 MUST NOT 再以间隔作为时刻头标签，MUST NOT 用上次发生时刻加间隔得到 `nextAt`。推理特征 MUST 包含当前时刻，MUST 包含夜间维额外特征，MUST 包含各用量、用时事件最近一次已完成量。用量头与用时头 MUST 仍直接学习该次用量或用时，并 MUST 使用与时刻头相同的夜间维特征与最近已完成用量、用时。1 小时超时 MUST NOT 进入模型。
 
 #### Scenario: 出口是完整时刻秒
 
@@ -415,6 +415,12 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 - **WHEN** 该宝宝已有夜间开始的长睡，随后白天又记下小睡并再次推理
 - **THEN** 时刻头与用时头 MUST 能使用该夜间长睡的开始钟点与用时
 - **AND** MUST NOT 仅因白天记录已超过混合回看条数就把该夜间长睡从特征中丢掉
+
+#### Scenario: 推理看见跨事件最近用量用时
+
+- **WHEN** 该宝宝最近已有配方奶用量与睡眠用时，且混合回看已被其它记录占满后再次推理
+- **THEN** 时刻头、用时头与用量头 MUST 仍能使用这些最近已完成量
+- **AND** MUST NOT 只让被预测的那一个桶看见自己的量
 
 ### Requirement: Python 推理 SHALL 只返回当前之后的预测 JSON
 
@@ -520,6 +526,23 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 - **WHEN** 某桶时刻头给出的值无法还原为晚于当前时刻的 unix 秒
 - **THEN** 系统 MUST 省略该桶
 - **AND** MUST NOT 用中位数、亲和、默认间隔或截断后的数字写入该桶 `nextAt`
+
+### Requirement: version 7 在线模型 MUST 作废并按近窗重建
+
+特征维变化后，盘上 version 7 及更早的模型文件 MUST NOT 再当作可推理的当前在线模型。该宝宝非预约合计不少于 30 条时，下一次 train、infer 或 deliver MUST 按当时最近最多 1000 条非预约重建当前版本模型后再给出预测。重建完成前 MUST NOT 继续用旧权重输出 `nextAt` 或 expect。只读 status MUST NOT 把 version 7 文件报成已完成。
+
+#### Scenario: 部署后 version 7 触发重建
+
+- **WHEN** 盘上仍是 version 7 在线模型，且该宝宝非预约不少于 30 条，随后发生 train、infer 或 deliver
+- **THEN** 系统 MUST 重建当前版本在线模型
+- **AND** 成功响应中的 `nextAt` MUST 来自重建后的模型
+
+#### Scenario: version 7 只读状态未完成
+
+- **WHEN** 盘上仍是 version 7 在线模型且只读查询 status
+- **THEN** `trained` MUST 为假
+- **AND** 当下原因 MUST 能识别为旧模型
+- **AND** MUST NOT 因此改写或删除该文件
 
 ### Requirement: version 6 在线模型 MUST 作废并按近窗重建
 
@@ -712,7 +735,7 @@ Go MUST 作为 Pro pending、alerts、activeEtas 与展示快照的唯一写者�
 
 ### Requirement: 学习 SHALL 使用混合历史且出口仍按今日桶
 
-学习 MUST 让模型接触混合事件及其用量、用时，MUST NOT 以亲和钟点权重、月龄半衰期、直方图护栏或漏记追赶作为 Pro 预测规则。推理出口 MUST 仍按今日预测桶：`mergePredict=true` 且有子的根只输出根级正 `nextAt`，MUST NOT 挂 `expectKind`、用量或用时；非合并事件在有把握时 MUST 可带 expect。模型 MUST 能在学习中使用合并根下叶子的用量或用时。某桶无法给出未来正 `nextAt` 时 MUST 省略该桶，MUST NOT 伪造时刻。`nextAt` MUST 由时刻头直接给出的完整时刻还原为 unix 秒。系统 MUST NOT 再按间隔计算 `nextAt`。夜间维 MUST 只作为额外特征，MUST NOT 替代混合历史，MUST NOT 拆成小睡与夜睡两个出口。
+学习 MUST 让模型接触混合事件及其用量、用时，MUST NOT 以亲和钟点权重、月龄半衰期、直方图护栏或漏记追赶作为 Pro 预测规则。推理出口 MUST 仍按今日预测桶：`mergePredict=true` 且有子的根只输出根级正 `nextAt`，MUST NOT 挂 `expectKind`、用量或用时；非合并事件在有把握时 MUST 可带 expect。模型 MUST 能在学习中使用合并根下叶子的用量或用时。某桶无法给出未来正 `nextAt` 时 MUST 省略该桶，MUST NOT 伪造时刻。`nextAt` MUST 由时刻头直接给出的完整时刻还原为 unix 秒。系统 MUST NOT 再按间隔计算 `nextAt`。夜间维 MUST 只作为额外特征，MUST NOT 替代混合历史，MUST NOT 拆成小睡与夜睡两个出口。各用量、用时事件最近已完成量 MUST 作为额外特征，MUST NOT 替代混合历史。
 
 #### Scenario: 合并根只出根时刻
 
@@ -742,6 +765,46 @@ Go MUST 作为 Pro pending、alerts、activeEtas 与展示快照的唯一写者�
 - **WHEN** 同一睡眠桶在白天小睡后与傍晚分别推理成功
 - **THEN** 两次 MUST 仍按该睡眠桶给出正 `nextAt`
 - **AND** MUST NOT 改成分别输出小睡桶与夜睡桶
+
+#### Scenario: 合并根推理仍看见叶子最近量
+
+- **WHEN** 喂养根为合并预测，其下叶子已有最近配方奶用量或母乳用时，且推理成功
+- **THEN** 该根时刻推理特征 MUST 仍含这些叶子最近已完成量
+- **AND** 出口仍 MUST 只给根级 `nextAt`
+
+### Requirement: 推理特征 SHALL 钉住各用量用时事件最近已完成量
+
+按宝宝学习与推理的当次特征 MUST 钉住各用量、用时事件最近一次已完成的量。用量事件 MUST 钉最近一次正用量，用时事件 MUST 钉最近一次正用时。进行中且尚无结束的用时 MUST NOT 当作已完成用时。缺项 MUST 填 0。这些钉扎量 MUST 对所有预测桶可见。系统 MUST NOT 按事件是否为睡眠另开一套钉扎规则。权重 MUST 由在线估计器学习。系统 MUST NOT 人工规定下次时刻必须后移，MUST NOT 在推理时放大这些钉扎量。
+
+#### Scenario: 回看被挤出后仍看见白天用量用时
+
+- **WHEN** 该宝宝刚记下配方奶用量与白天睡眠用时，随后又连续记下不少于混合回看条数的其它非预约，并再次推理
+- **THEN** 当次特征 MUST 仍含该次配方奶用量与该次白天睡眠用时
+- **AND** MUST NOT 仅因这些记录已离开混合回看条数就把它们从当次特征丢掉
+
+#### Scenario: 睡眠特征能看见配方奶用量
+
+- **WHEN** 该宝宝最近有一次已完成的配方奶用量，随后推理睡眠桶
+- **THEN** 该次睡眠推理特征 MUST 含这次配方奶用量
+- **AND** MUST NOT 只把用量留给配方奶自己的推理
+
+#### Scenario: 配方奶特征能看见睡眠用时
+
+- **WHEN** 该宝宝最近有一次已结束的睡眠用时，随后推理配方奶桶
+- **THEN** 该次配方奶推理特征 MUST 含这次睡眠用时
+- **AND** MUST NOT 按是否睡眠决定要不要钉住该用时
+
+#### Scenario: 进行中用时不冒充已完成
+
+- **WHEN** 一条用时记录已开始但尚无结束时刻，并再次推理
+- **THEN** 该条 MUST NOT 作为已完成用时写入对应钉扎槽
+- **AND** 该记录结束并写回后，当次特征 MUST 能改用这次正用时
+
+#### Scenario: 不规定长觉或吃多必须后移
+
+- **WHEN** 最近一次睡眠用时长于以往，或最近一次配方奶用量大于以往，且模型已就绪并推理成功
+- **THEN** 系统 MUST 仍只按时刻头给出的未来 `nextAt` 出口
+- **AND** MUST NOT 仅因这次用时或用量更大就把 `nextAt` 人工改晚
 
 ### Requirement: 推理特征 SHALL 包含夜间维额外特征
 
@@ -959,7 +1022,7 @@ When `predict_channel=active`, the service MUST load active-eta from Go and matc
 
 ### Requirement: python-prediction SHALL 提供只读模型运维状态
 
-`python-prediction` MUST 提供按 `deviceNo` 查询的内部只读状态接口，并 MUST 校验与 train/infer 相同的内部密钥。查询 MUST NOT 训练、MUST NOT 推理、MUST NOT 写入或替换模型文件，MUST NOT 创建该宝宝模型目录。`trained` 为真 MUST 表示盘上存在可加载的当前版本在线模型。version 6 及更早的文件 MUST NOT 使 `trained` 为真。
+`python-prediction` MUST 提供按 `deviceNo` 查询的内部只读状态接口，并 MUST 校验与 train/infer 相同的内部密钥。查询 MUST NOT 训练、MUST NOT 推理、MUST NOT 写入或替换模型文件，MUST NOT 创建该宝宝模型目录。`trained` 为真 MUST 表示盘上存在可加载的当前版本在线模型。version 7 及更早的文件 MUST NOT 使 `trained` 为真。
 
 #### Scenario: 无密钥拒绝
 
@@ -974,7 +1037,7 @@ When `predict_channel=active`, the service MUST load active-eta from Go and matc
 
 #### Scenario: 旧 MLP 文件不算已完成
 
-- **WHEN** 盘上只有 version 6 或更早的在线模型文件且只读查询成功
+- **WHEN** 盘上只有 version 7 或更早的在线模型文件且只读查询成功
 - **THEN** `trained` MUST 为假
 - **AND** MUST NOT 因此改写或删除该文件
 
@@ -1034,7 +1097,7 @@ When `predict_channel=active`, the service MUST load active-eta from Go and matc
 
 #### Scenario: 旧模型与损坏模型可区分
 
-- **WHEN** 盘上是 version 6 或更早的在线模型，或模型文件无法读取
+- **WHEN** 盘上是 version 7 或更早的在线模型，或模型文件无法读取
 - **THEN** 当下原因 MUST 能区分旧模型与无法读取
 - **AND** 中文说明 MUST 分别为运维说明尚未换成当前在线模型，或模型无法读取
 

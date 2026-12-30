@@ -48,6 +48,7 @@ from prediction.trainer import (
     infer_online,
     is_online_model,
     learn_record,
+    model_feature_dim_matches,
     model_times_are_seconds,
 )
 
@@ -78,6 +79,16 @@ def resolve_mutation(mutation: Optional[str], created_non_appointment: bool) -> 
     return "none"
 
 
+def _stored_feature_dim(model: Any) -> int:
+    """读取模型保存的特征长度；缺项或非法视为 0。"""
+    if not isinstance(model, dict):
+        return 0
+    try:
+        return max(0, int(model.get("featureDim") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _load_online(device_no: str) -> Optional[Dict[str, Any]]:
     if not has_published_model(device_no):
         return None
@@ -88,7 +99,25 @@ def _load_online(device_no: str) -> Optional[Dict[str, Any]]:
     if not model_times_are_seconds(model):
         logger.info("模型时刻或间隔不是秒级量级，待重建 deviceNoLen=%d", len(device_no))
         return None
+    if _stored_feature_dim(model) <= 0:
+        logger.info("模型缺少特征长度，待重建 deviceNoLen=%d", len(device_no))
+        return None
     return model
+
+
+def _reject_if_dim_mismatch(
+    model: Optional[Dict[str, Any]],
+    catalog: EventCatalog,
+    window: List[Dict[str, Any]],
+    device_no: str,
+) -> Optional[Dict[str, Any]]:
+    """特征长度与当前目录/窗口不符时当作不可推理。"""
+    if model is None:
+        return None
+    if model_feature_dim_matches(model, catalog, sort_mixed_oldest_first(window)):
+        return model
+    logger.info("特征长度不符，待重建 deviceNoLen=%d", len(device_no))
+    return None
 
 
 def _persist(device_no: str, model: Dict[str, Any]) -> None:
@@ -184,6 +213,28 @@ def _inspect_disk(device_no: str) -> Dict[str, Any]:
             "version": version,
             "health": health,
         }
+    if _stored_feature_dim(model) <= 0:
+        return {
+            "trained": False,
+            "diskReason": "feature_dim_mismatch",
+            "trainedAt": trained_at,
+            "version": version,
+            "health": health,
+        }
+    try:
+        catalog = EventCatalog.load()
+        window, _count, _pages = fetch_train_window(device_no, catalog)
+        if not model_feature_dim_matches(model, catalog, sort_mixed_oldest_first(window)):
+            return {
+                "trained": False,
+                "diskReason": "feature_dim_mismatch",
+                "trainedAt": trained_at,
+                "version": version,
+                "health": health,
+            }
+    except Exception as exc:
+        # 只读查询拉窗失败时，仍按盘上版本与已存长度给出当下态。
+        logger.warning("只读核对特征长度失败 deviceNoLen=%d err=%s", len(device_no), exc)
     last_id = int(model.get("lastHistoryId") or meta.get("lastLearnedHistoryId") or 0)
     last_start = int(model.get("lastStartTime") or meta.get("lastLearnedStartTime") or 0)
     health = {
@@ -242,6 +293,11 @@ def _ops_reason_message(
         if not sample_known:
             msg = f"{msg}。{unknown_tail}"
         return "unscaled_model", msg
+    if disk_reason == "feature_dim_mismatch":
+        msg = "盘上模型特征长度与当前目录不符，待按当前历史重建"
+        if not sample_known:
+            msg = f"{msg}。{unknown_tail}"
+        return "feature_dim_mismatch", msg
     if not trained:
         if not sample_known:
             return disk_reason or "no_model", unknown_tail
@@ -479,6 +535,9 @@ def infer_device(
             meta = load_meta(dn)
             last_id = int((model or {}).get("lastHistoryId") or meta.get("lastLearnedHistoryId") or 0)
             last_start = int((model or {}).get("lastStartTime") or meta.get("lastLearnedStartTime") or 0)
+            if model is not None:
+                probe_window, _probe_count, _probe_pages = fetch_train_window(dn, catalog)
+                model = _reject_if_dim_mismatch(model, catalog, probe_window, dn)
 
             if model is None or mut == "rebuild":
                 model, window, count = _rebuild(dn, catalog)
