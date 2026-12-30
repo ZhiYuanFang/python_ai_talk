@@ -528,8 +528,8 @@ def infer_online(
     """
     先按叶子推理，再按根汇总。
 
-    无子根用自己的未来时刻；有子根取 nextAt 最早的胜出子，并列取较小 leafEventId。
-    给不出未来时刻则省略该根。
+    无子根用自己的未来时刻；有子根取 nextAt 最早的胜出子，并列取较小 eventId。
+    出口保留胜出叶子身份，并显式带 rootEventId。给不出未来时刻则省略该根。
     """
     import time
 
@@ -573,11 +573,13 @@ def infer_online(
         if chosen is None:
             continue
         out = dict(chosen)
-        out["eventId"] = root_id
-        title = catalog.title(root_id)
+        # 出口是胜出叶子自己的结果；根只作分组键。
+        out["eventId"] = chosen_leaf
+        out["rootEventId"] = root_id
+        title = catalog.title(chosen_leaf)
         if title:
             out["title"] = title
-        if catalog.has_children(root_id) and chosen_leaf > 0:
+        if chosen_leaf > 0:
             out["leafEventId"] = chosen_leaf
         events.append(out)
     events.sort(key=lambda x: int(x.get("nextAt") or 0))

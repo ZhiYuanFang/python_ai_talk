@@ -77,8 +77,10 @@ def filter_closed_forecast_items(
     for item in items:
         if not isinstance(item, dict):
             continue
+        root_id = int(item.get("rootEventId") or 0)
         eid = int(item.get("eventId") or 0)
-        if event_forecast_closed(eid, closed_roots, catalog):
+        group_id = root_id if root_id > 0 else eid
+        if event_forecast_closed(group_id, closed_roots, catalog):
             continue
         out.append(item)
     return out

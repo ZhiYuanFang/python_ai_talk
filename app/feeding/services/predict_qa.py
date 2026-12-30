@@ -4,7 +4,7 @@
 业务说明：
 active 消费 active-eta 的 expectEndAt 与预计用量/时长；无正结束仍可识别进行中。
 next 消费 imminent 的 nextAt 与预计用量/时长；可选 parentEventName 供根名反推。
-按段事件 id 与目录归根对齐 leaf/root/eventId；MUST NOT 依赖 expectLeafTitle。
+按段事件 id 对齐叶子 eventId 与根 rootEventId；MUST NOT 依赖 expectLeafTitle。
 clock / remain 分维播报；remain 超时固定「已经过了预计时间」。
 无匹配时估不准，禁止回落查史「上一次…用时」。
 对齐 Go predict-merge-predict-contract：parentEventName 仅 pending。
@@ -244,11 +244,12 @@ def match_imminent_item(
     now: Optional[datetime] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    取 imminent 整条：根话语匹配根 eventId；子话语匹配子 eventId 或根条目 leafEventId。
+    取 imminent 整条：问叶子匹配该叶 eventId；问根匹配 rootEventId。
 
     业务说明：
-    Pro pending 按根给出，有子时另带 leafEventId。问根命中根 eventId；
-    问子只命中该根条目的 leafEventId，避免胜出子换成兄弟后误报。
+    Pro pending 每个根至多一条胜出叶子结果，显式带 rootEventId。
+    问根命中 rootEventId（兼容旧根 eventId）；问子命中叶子 eventId
+    （兼容旧 leafEventId）。问兄弟叶不得因同根误报。
     未命中且所指为根时再按 parentEventName 反推。多条时与 nextAt 选择相同。
     忽略 expectLeafTitle。
     """
@@ -264,8 +265,11 @@ def match_imminent_item(
             continue
         eid = it.get("eventId") or it.get("event_id")
         win = it.get("leafEventId") or it.get("leaf_event_id")
+        rid = it.get("rootEventId") or it.get("root_event_id")
         if asking_root:
-            if root and _ids_equal(root, eid):
+            if root and _ids_equal(root, rid):
+                matched.append(it)
+            elif root and not rid and _ids_equal(root, eid):
                 matched.append(it)
             continue
         if leaf and (_ids_equal(leaf, eid) or _ids_equal(leaf, win)):

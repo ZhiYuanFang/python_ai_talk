@@ -422,13 +422,21 @@ def _decorate_item(
     median = int(item.get("medianSec") or 0)
     if is_duration_seconds(median):
         out["medianSec"] = median
-    title = str(item.get("title") or catalog.title(bucket_id) or "").strip()
+    title = str(item.get("title") or catalog.title(eid) or catalog.title(bucket_id) or "").strip()
     if title:
         out["title"] = title
-    parent = catalog.parent_event_name(bucket_id)
+    parent = catalog.parent_event_name(eid) or catalog.parent_event_name(bucket_id)
     if parent:
         out["parentEventName"] = parent
+    # 根只作分组；缺省时按目录把叶子归根。
+    root_id = int(item.get("rootEventId") or 0)
+    if root_id <= 0:
+        root_id = catalog.root_id(eid) or eid
+    if root_id > 0:
+        out["rootEventId"] = root_id
     leaf_id = int(item.get("leafEventId") or 0)
+    if leaf_id <= 0:
+        leaf_id = eid
     if leaf_id > 0:
         out["leafEventId"] = leaf_id
     kind = str(item.get("expectKind") or "").strip()
