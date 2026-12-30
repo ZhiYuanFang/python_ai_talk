@@ -5,7 +5,7 @@
 一宝宝一份 HistGradientBoosting 回归，时刻头与用量/用时头共用混合特征。
 CUD 与首训都按当时窗口批量 fit，不再逐条 partial_fit。
 时刻与用时按小时学习，推理再乘回秒；用量保持 ml。
-时刻头学习相对查询锚的下一次完整时刻，出口还原为 unix 秒。
+时刻头在发生后查询点学习到下一次真实发生的剩余时间，出口还原为 unix 秒。
 特征含最近 32 条混合事件的 id、用量、用时、钟点，以及查询时刻。
 不再构造夜间维，也不按 mergePredict 并桶。
 各用量、用时叶子最近一次已完成量钉在向量末尾，所有查询叶子共用。
@@ -14,6 +14,7 @@ CUD 与首训都按当时窗口批量 fit，不再逐条 partial_fit。
 
 from __future__ import annotations
 
+import bisect
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -32,7 +33,11 @@ from prediction.samples import (
     sort_mixed_oldest_first,
 )
 from prediction.settings import FEATURE_TAPE, MODEL_VERSION
-from prediction.time_units import is_duration_seconds, is_unix_seconds
+from prediction.time_units import (
+    is_duration_seconds,
+    is_unix_seconds,
+    round_expect_amount_half_up,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -329,23 +334,75 @@ def _remember_gap(model: Dict[str, Any], leaf_id: int, gap: float) -> None:
     gaps[key] = arr[-20:]
 
 
+def _starts_by_leaf(ordered: List[Dict[str, Any]]) -> Dict[int, List[int]]:
+    """每个叶子按时间正序的发生时刻，供回看下一次真实发生。"""
+    out: Dict[int, List[int]] = {}
+    for row in ordered:
+        leaf_id = _leaf_key(_event_id(row))
+        start = _start_time(row)
+        if leaf_id <= 0 or not is_unix_seconds(start):
+            continue
+        out.setdefault(leaf_id, []).append(start)
+    return out
+
+
+def _next_start_after(starts: List[int], query_at: int) -> int:
+    """查询锚之后该叶下一次真实发生；没有则 0。"""
+    if not starts or query_at <= 0:
+        return 0
+    idx = bisect.bisect_right(starts, int(query_at))
+    if idx >= len(starts):
+        return 0
+    return int(starts[idx])
+
+
+def _collect_remaining_samples(
+    history_including_now: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    query_at: int,
+    last_map: Dict[str, Any],
+    starts_by_leaf: Dict[int, List[int]],
+    next_x: List[np.ndarray],
+    next_y: List[float],
+) -> None:
+    """
+    在查询锚 t 为每个已发生且后面还会再出现的叶子收集剩余时间样本。
+
+    标签是下一次真实 startTime 减查询锚，不是两次发生间隔。
+    """
+    if not is_unix_seconds(query_at):
+        return
+    for leaf_id, starts in starts_by_leaf.items():
+        if catalog.is_appointment(leaf_id) or catalog.is_appointment(catalog.root_id(leaf_id)):
+            continue
+        last_start = normalize_prev_start(last_map.get(str(leaf_id)))
+        if last_start <= 0 or last_start > query_at:
+            continue
+        next_start = _next_start_after(starts, query_at)
+        if next_start <= query_at:
+            continue
+        remaining = float(next_start - query_at)
+        if not is_duration_seconds(int(remaining)):
+            continue
+        x = build_features(history_including_now, catalog, leaf_id, query_at)
+        next_x.append(x[0])
+        next_y.append(remaining)
+
+
 def _collect_record(
     model: Dict[str, Any],
     history_before: List[Dict[str, Any]],
     row: Dict[str, Any],
     catalog: EventCatalog,
-    next_x: List[np.ndarray],
-    next_y: List[float],
     dur_x: List[np.ndarray],
     dur_y: List[float],
     amt_x: List[np.ndarray],
     amt_y: List[float],
 ) -> None:
     """
-    收集一条非预约的训练样本。
+    收集一条非预约的用量/用时样本，并更新叶子上次发生与观察间隔。
 
-    时刻标签在该叶子再次出现时补齐：以上一次发生为查询锚，学习到下一次的相对完整时刻。
-    用量/已结束用时到达时收集 expect 样本。
+    时刻头样本改由发生后查询点收集，这里只把相邻发生间隔记入告警用 bucketGaps。
     """
     eid = _event_id(row)
     start = _start_time(row)
@@ -356,13 +413,10 @@ def _collect_record(
     prev = normalize_prev_start(last_map.get(str(leaf_id)))
     hist = list(history_before)
     if prev > 0 and start > prev:
-        offset = float(start - prev)
-        # 间隔必须是秒级时长，避免毫秒或爆炸值进入时刻标签。
-        if is_duration_seconds(int(offset)):
-            x = build_features(hist, catalog, leaf_id, prev)
-            next_x.append(x[0])
-            next_y.append(offset)
-            _remember_gap(model, leaf_id, offset)
+        gap = float(start - prev)
+        # 观察间隔只给告警中位，不当作时刻头标签。
+        if is_duration_seconds(int(gap)):
+            _remember_gap(model, leaf_id, gap)
     after = hist + [row]
     etype = catalog.event_type(eid)
     dur = _duration_sec(row)
@@ -401,20 +455,29 @@ def fit_online_model(
     dur_y: List[float] = []
     amt_x: List[np.ndarray] = []
     amt_y: List[float] = []
+    starts_by_leaf = _starts_by_leaf(ordered)
     for row in ordered:
         _collect_record(
             model,
             history,
             row,
             catalog,
-            next_x,
-            next_y,
             dur_x,
             dur_y,
             amt_x,
             amt_y,
         )
         history.append(row)
+        query_at = _start_time(row)
+        _collect_remaining_samples(
+            history,
+            catalog,
+            query_at,
+            model.setdefault("lastStartByBucket", {}),
+            starts_by_leaf,
+            next_x,
+            next_y,
+        )
     _fit_head_batch(model["nextAt"], next_x, next_y)
     _fit_head_batch(model["duration"], dur_x, dur_y)
     _fit_head_batch(model["amount"], amt_x, amt_y)
@@ -456,9 +519,10 @@ def _attach_expect(
             item["expectDurationSec"] = dur_sec
     if "expectKind" not in item and etype != "time" and etype != "one":
         amt = _predict_head(model.get("amount") or {}, x_leaf)
-        if amt and amt > 0:
+        amt_i = round_expect_amount_half_up(amt)
+        if amt_i > 0:
             item["expectKind"] = "amount"
-            item["expectAmount"] = float(amt)
+            item["expectAmount"] = amt_i
             unit = str((model.get("units") or {}).get(str(leaf_id)) or catalog.unit(leaf_id) or "").strip()
             if unit:
                 item["expectUnit"] = unit
@@ -526,10 +590,10 @@ def infer_online(
     now: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
-    先按叶子推理，再按根汇总。
+    按叶子分别推理并出口。
 
-    无子根用自己的未来时刻；有子根取 nextAt 最早的胜出子，并列取较小 eventId。
-    出口保留胜出叶子身份，并显式带 rootEventId。给不出未来时刻则省略该根。
+    无子根用自己的未来时刻；有子时每个能给出未来时刻的叶子各一条。
+    每条保留叶子身份，并显式带 rootEventId。给不出未来时刻则省略该叶。
     """
     import time
 
@@ -542,45 +606,25 @@ def infer_online(
         leaf_id = _leaf_key(_event_id(row))
         if leaf_id > 0:
             last_row_by_leaf[leaf_id] = row
-    leaf_items: Dict[int, Dict[str, Any]] = {}
+    events: List[Dict[str, Any]] = []
     for leaf_id, last in last_row_by_leaf.items():
         item = _predict_leaf_item(model, ordered, catalog, leaf_id, last, query_at)
-        if item:
-            leaf_items[leaf_id] = item
-
-    by_root: Dict[int, List[Tuple[int, Dict[str, Any]]]] = {}
-    for leaf_id, item in leaf_items.items():
-        root = catalog.root_id(leaf_id) or leaf_id
-        by_root.setdefault(root, []).append((leaf_id, item))
-
-    events: List[Dict[str, Any]] = []
-    for root_id, cands in by_root.items():
-        chosen_leaf = 0
-        chosen: Optional[Dict[str, Any]] = None
-        if catalog.has_children(root_id):
-            kids = [(leaf_id, item) for leaf_id, item in cands if leaf_id != root_id]
-            if not kids:
-                continue
-            kids.sort(key=lambda pair: (int(pair[1].get("nextAt") or 0), int(pair[0])))
-            chosen_leaf, chosen = kids[0]
-        else:
-            for leaf_id, item in cands:
-                if leaf_id == root_id:
-                    chosen_leaf, chosen = leaf_id, item
-                    break
-            if chosen is None:
-                continue
-        if chosen is None:
+        if not item:
             continue
-        out = dict(chosen)
-        # 出口是胜出叶子自己的结果；根只作分组键。
-        out["eventId"] = chosen_leaf
+        root_id = catalog.root_id(leaf_id) or leaf_id
+        # 有子根只出叶子，不出根自己那一条。
+        if catalog.has_children(root_id) and leaf_id == root_id:
+            continue
+        if catalog.has_children(leaf_id):
+            continue
+        out = dict(item)
+        out["eventId"] = leaf_id
         out["rootEventId"] = root_id
-        title = catalog.title(chosen_leaf)
+        title = catalog.title(leaf_id)
         if title:
             out["title"] = title
-        if chosen_leaf > 0:
-            out["leafEventId"] = chosen_leaf
+        if leaf_id > 0:
+            out["leafEventId"] = leaf_id
         events.append(out)
     events.sort(key=lambda x: int(x.get("nextAt") or 0))
     return events

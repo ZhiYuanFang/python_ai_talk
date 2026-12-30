@@ -4,7 +4,7 @@
 业务说明：
 学习使用混合历史，不按桶切开。
 Pro 学习与叶子推理按记录自身事件 id，不再按 mergePredict 并桶。
-出口按根选出胜出叶，结果保留叶子身份并填写 rootEventId。预约事件不进在线模型。
+出口按已发生叶子各给一条，结果保留叶子身份并填写 rootEventId。预约事件不进在线模型。
 """
 
 from __future__ import annotations

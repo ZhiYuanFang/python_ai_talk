@@ -8,7 +8,8 @@ imminent 名称优先 title；根名可经 parentEventName 反推（对齐 Go pr
 miss 或命中事件 isAppointment → 冷路径：近 7 日算法（或预约约定）+ 语境史 compact + LLM；
 预约仅看该事件自身字段（对齐 Go），不按根/子树聚合；
 算法结果 Redis 快照 TTL 10min；样本不足/无约定直接降级，禁止编造与查史用时回落。
-热路径未命中时：父则改用最近有锚点的子；子则再试父一次。预约无约定时同样再试父一次。
+active 未命中时：父则改用最近有锚点的子；子则再试父一次。
+next 问叶子未命中时禁止亲属回落到父根或同根胜出条。预约无约定时同样再试父一次。
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ from app.feeding.services.predict_qa import (
     pending_speak_name,
     read_expect_amount,
     read_expect_duration_sec,
+    round_expect_amount_half_up,
     read_expect_unit,
     read_positive_expect_end,
     uncertainty_message,
@@ -74,6 +76,12 @@ _TEMPORAL_HINT = re.compile(
 _PATTERN_HINT = re.compile(
     r"隔多久|间隔|勤不勤|一般几点|根据记录|看看最近|规律|比上次|和上次|对比"
 )
+
+
+def _cached_expect_amount(raw: Any) -> Optional[float]:
+    """快照缓存里的旧小数用量收成整数；收成 0 视为没有。"""
+    amount = round_expect_amount_half_up(raw)
+    return float(amount) if amount > 0 else None
 
 
 def _needs_context_history(user_text: str) -> bool:
@@ -356,7 +364,8 @@ async def speak_predict(state: Any) -> Dict[str, Any]:
                         next_item.get("nextAt") or next_item.get("next_at")
                     )
                     ename = pending_speak_name(next_item, ename) or ename
-                if anchor is None:
+                # 问根已按 rootEventId 取最近叶；问叶子未命中不得回落到父根或兄弟叶。
+                if anchor is None and is_parent_event(eid, full_events):
                     kin_anchor, kin_name = _kin_predict_anchor(
                         event_id=eid,
                         full_events=full_events,
@@ -567,7 +576,7 @@ async def _resolve_tool_result(
                 confidence=float(cached.get("confidence") or 0),
                 expect_kind=cached.get("expect_kind"),
                 expect_duration_sec=cached.get("expect_duration_sec"),
-                expect_amount=cached.get("expect_amount"),
+                expect_amount=_cached_expect_amount(cached.get("expect_amount")),
                 expect_unit=cached.get("expect_unit"),
                 expect_leaf_title=cached.get("expect_leaf_title"),
                 source=str(cached.get("source") or "cache"),

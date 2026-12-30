@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.feeding.services.predict_qa import round_expect_amount_half_up
 from app.shared.history_window import shanghai_tz
 
 # 与 Flutter 常量对齐
@@ -528,9 +529,12 @@ def _attach_expect(
     if dur is not None and dur > 0:
         result.expect_duration_sec = int(round(dur))
     if amt_med is not None and amt_med > 0:
-        result.expect_amount = float(amt_med)
-        result.expect_unit = amt_unit or None
-        result.expect_leaf_title = amt_leaf or None
+        # 预估用量收到个位；收成后不再为正就当没有用量格。
+        amt_i = round_expect_amount_half_up(amt_med)
+        if amt_i > 0:
+            result.expect_amount = amt_i
+            result.expect_unit = amt_unit or None
+            result.expect_leaf_title = amt_leaf or None
     if result.expect_duration_sec and result.expect_amount:
         result.expect_kind = "both"
     elif result.expect_duration_sec:

@@ -12,6 +12,7 @@ clock / remain 分维播报；remain 超时固定「已经过了预计时间」�
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -139,11 +140,28 @@ def read_expect_duration_sec(item: Dict[str, Any]) -> Optional[int]:
     return None
 
 
+def round_expect_amount_half_up(raw: Any) -> int:
+    """
+    预估用量半档向上收成整数。
+
+    禁止用内置 round()。收成后不再为正时返回 0。
+    """
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0
+    if value <= 0 or math.isnan(value) or math.isinf(value):
+        return 0
+    rounded = int(math.floor(value + 0.5))
+    return rounded if rounded > 0 else 0
+
+
 def read_expect_amount(item: Dict[str, Any]) -> Optional[float]:
     """
     从 Go 条目读取预计用量。
 
-    依次看 expectAmount、expect_amount。0 或空视为没有。
+    依次看 expectAmount、expect_amount。旧小数按半档向上收成整数；
+    收成后不再为正视为没有。
     """
     if not isinstance(item, dict):
         return None
@@ -151,12 +169,9 @@ def read_expect_amount(item: Dict[str, Any]) -> Optional[float]:
         raw = item.get(key)
         if raw in (None, ""):
             continue
-        try:
-            amount = float(raw)
-        except (TypeError, ValueError):
-            continue
+        amount = round_expect_amount_half_up(raw)
         if amount > 0:
-            return amount
+            return float(amount)
     return None
 
 
@@ -247,9 +262,10 @@ def match_imminent_item(
     取 imminent 整条：问叶子匹配该叶 eventId；问根匹配 rootEventId。
 
     业务说明：
-    Pro pending 每个根至多一条胜出叶子结果，显式带 rootEventId。
-    问根命中 rootEventId（兼容旧根 eventId）；问子命中叶子 eventId
-    （兼容旧 leafEventId）。问兄弟叶不得因同根误报。
+    Pro pending 按已发生叶子各一条，显式带 rootEventId。
+    问根命中 rootEventId（兼容旧根 eventId）并取最近未来 nextAt；
+    问子命中该叶 eventId（兼容旧 leafEventId）。问兄弟叶不得因同根误报。
+    问叶子未命中时不得改用父根或同根另一叶。
     未命中且所指为根时再按 parentEventName 反推。多条时与 nextAt 选择相同。
     忽略 expectLeafTitle。
     """
@@ -306,9 +322,10 @@ def format_go_measure_answer(
     if aspect == "duration" and duration_sec and duration_sec > 0:
         return f"这次{name}预计持续大约{_format_remain_hm(int(duration_sec))}。"
     if aspect == "amount" and amount and amount > 0:
-        num = float(amount)
-        text = str(int(num)) if num.is_integer() else str(num)
-        return f"这次{name}预计大约{text}{(unit or '').strip()}。"
+        num = round_expect_amount_half_up(amount)
+        if num <= 0:
+            return ""
+        return f"这次{name}预计大约{num}{(unit or '').strip()}。"
     return ""
 
 

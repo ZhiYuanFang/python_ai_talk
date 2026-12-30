@@ -75,8 +75,8 @@ FIRST_TRAIN_WINDOW = 1000
 # 混合特征历史槽条数：容量上限，不是昼夜规则
 FEATURE_TAPE = 32
 LIST_PAGE_SIZE = 100
-# 树模型、去夜间维、按根出口后作废 version 8；仅当前版本可推理
-MODEL_VERSION = 9
+# 时刻头改发生后查询点后作废 version 9；仅当前版本可推理
+MODEL_VERSION = 10
 # 兼容旧引用：门槛仍是 30 条合计，不再表示按桶窗口
 SAMPLE_WINDOW = MIN_NON_APPT
 # 延时插件可表达的最大 delay（毫秒）

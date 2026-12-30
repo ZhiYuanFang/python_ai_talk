@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 # 与 talk 查史一致：大于该门槛视为毫秒
@@ -51,3 +52,20 @@ def is_duration_seconds(raw: Any) -> bool:
     except (TypeError, ValueError):
         return False
     return 0 < n < DURATION_SEC_MAX
+
+
+def round_expect_amount_half_up(raw: Any) -> int:
+    """
+    预估用量半档向上收成整数。
+
+    禁止用内置 round()：银行家舍入会把 120.5 收成 120。
+    收成后不再为正时返回 0，表示没有用量把握。
+    """
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0
+    if value <= 0 or math.isnan(value) or math.isinf(value):
+        return 0
+    rounded = int(math.floor(value + 0.5))
+    return rounded if rounded > 0 else 0

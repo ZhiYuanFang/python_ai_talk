@@ -4,7 +4,7 @@
 业务说明：
 首训须宝宝非预约合计不少于 30 条，样本为 ML 窗内最近最多 1000 条混合非预约。
 新增、改删与补记都按窗内近 1000 条重建后再推理。mutation=none 只推理。
-推理出口按根汇总胜出子。infer 与 deliver 都只返回 JSON，不写 Pro 键。不走亲和回落。
+推理出口按已发生叶子各给一条。infer 与 deliver 都只返回 JSON，不写 Pro 键。不走亲和回落。
 只读 status 返回当下门槛进度、学习健康与运维中文说明。
 """
 
@@ -41,7 +41,11 @@ from prediction.samples import (
     sort_mixed_oldest_first,
 )
 from prediction.settings import MIN_NON_APPT
-from prediction.time_units import is_duration_seconds, is_unix_seconds
+from prediction.time_units import (
+    is_duration_seconds,
+    is_unix_seconds,
+    round_expect_amount_half_up,
+)
 from prediction.trainer import (
     fit_online_model,
     infer_online,
@@ -444,12 +448,15 @@ def _decorate_item(
     if kind == "duration" and is_duration_seconds(dur):
         out["expectKind"] = "duration"
         out["expectDurationSec"] = dur
-    elif kind == "amount" and float(item.get("expectAmount") or 0) > 0:
-        out["expectKind"] = "amount"
-        out["expectAmount"] = float(item["expectAmount"])
-        unit = str(item.get("expectUnit") or "").strip()
-        if unit:
-            out["expectUnit"] = unit
+    elif kind == "amount":
+        # 装饰出口再收一次，挡住旧小数；收成后不再为正就剥掉用量格。
+        amt_i = round_expect_amount_half_up(item.get("expectAmount"))
+        if amt_i > 0:
+            out["expectKind"] = "amount"
+            out["expectAmount"] = amt_i
+            unit = str(item.get("expectUnit") or "").strip()
+            if unit:
+                out["expectUnit"] = unit
     return out
 
 
