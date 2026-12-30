@@ -3,6 +3,7 @@
 
 业务说明：
 一宝宝一份 SGD 在线回归，时刻头与用量/用时头共用混合特征。
+三头用 huber 损失，减轻混合尺度与偶发长间隔把权重训炸。
 时刻与用时按小时学习，推理再乘回秒；用量保持 ml。
 时刻头学习相对查询锚的下一次完整时刻，出口还原为 unix 秒。
 特征含最近事件的 id、用量、用时，以及查询时刻，预测桶只作为查询与出口，不切开训练。
@@ -142,8 +143,9 @@ def _night_features(history_oldest_first: List[Dict[str, Any]], query_at: int) -
 
 
 def _new_regressor() -> SGDRegressor:
+    # huber 对长间隔标签更稳，仍支持逐条 partial_fit。
     return SGDRegressor(
-        loss="squared_error",
+        loss="huber",
         penalty="l2",
         alpha=0.0001,
         learning_rate="invscaling",

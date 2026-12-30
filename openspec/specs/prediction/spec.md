@@ -504,6 +504,41 @@ Go 接口失败、没有匹配条目，或匹配条目上没有本轮格子的�
 - **THEN** `trained` MUST 为假
 - **AND** MUST NOT 因此在只读查询里改写模型文件
 
+### Requirement: 混合尺度特征下时刻头 SHALL 仍给出历史量级时刻
+
+首训或重建后，在线时刻头 MUST 在现有混合特征与夜间维上给出可还原为 unix 秒的未来 `nextAt`。特征中同时存在接近 0 到 1 的钟点维、按小时计的间隔与已过时长，以及偶发跨很多天的间隔时，系统 MUST NOT 把时刻头训成非 unix 秒量级，MUST NOT 因此对全部已发生非预约桶一律省略。给不出合法未来时刻的桶 MUST 省略，MUST NOT 用中位数、亲和、默认间隔或截断爆炸值补时刻。
+
+#### Scenario: 含跨天长间隔的窗重建后仍给出 unix 秒时刻
+
+- **WHEN** 该宝宝 ML 窗内时刻已是 unix 秒，且至少一桶相邻发生间隔达到数十天，随后完成当前版本首训或重建并推理成功
+- **THEN** 成功响应 MUST 含至少一个已发生非预约桶的正 `nextAt`
+- **AND** 这些 `nextAt` MUST 为与该桶 `lastStart` 同一量级的 unix 秒
+- **AND** MUST NOT 对全部已发生非预约桶一律省略
+
+#### Scenario: 爆炸偏移不得补点
+
+- **WHEN** 某桶时刻头给出的值无法还原为晚于当前时刻的 unix 秒
+- **THEN** 系统 MUST 省略该桶
+- **AND** MUST NOT 用中位数、亲和、默认间隔或截断后的数字写入该桶 `nextAt`
+
+### Requirement: version 6 在线模型 MUST 作废并按近窗重建
+
+估计器行为变更后，盘上 version 6 及更早的模型文件 MUST NOT 再当作可推理的当前在线模型。该宝宝非预约合计不少于 30 条时，下一次 train、infer 或 deliver MUST 按当时最近最多 1000 条非预约重建当前版本模型后再给出预测。重建完成前 MUST NOT 继续用旧权重输出 `nextAt` 或 expect。只读 status MUST NOT 把 version 6 文件报成已完成。
+
+#### Scenario: 部署后 version 6 触发重建
+
+- **WHEN** 盘上仍是 version 6 在线模型，且该宝宝非预约不少于 30 条，随后发生 train、infer 或 deliver
+- **THEN** 系统 MUST 重建当前版本在线模型
+- **AND** 成功响应中的 `nextAt` MUST 来自重建后的模型
+- **AND** 这些 `nextAt` MUST 为 unix 秒
+
+#### Scenario: version 6 只读状态未完成
+
+- **WHEN** 盘上仍是 version 6 在线模型且只读查询 status
+- **THEN** `trained` MUST 为假
+- **AND** 当下原因 MUST 能识别为旧模型
+- **AND** MUST NOT 因此改写或删除该文件
+
 ### Requirement: 非 unix 秒 nextAt MUST NOT 进入 1 小时留旧
 
 Go 写回时，旧猜或 Python 给出的 `nextAt` 若不是与当前时刻同一量级的 unix 秒，MUST 视为无效。无效旧猜 MUST 立即作废，MUST NOT 套 1 小时留旧，MUST NOT 写入 `missedTips`。无效新值 MUST 视为该桶未给出。系统 MUST NOT 把无效 `nextAt` 写入 pending、展示或叫醒。
@@ -742,7 +777,7 @@ Go MUST 作为 Pro pending、alerts、activeEtas 与展示快照的唯一写者�
 
 ### Requirement: 在线学习 SHALL 使用可逐条更新的稳定估计器
 
-按宝宝在线学习 MUST 使用支持逐条增量更新的稳定估计器。首训、新增学习与改删重建 MUST 仍走该估计器。系统 MUST NOT 继续用无法在逐条增量下学到历史量级的旧估计器给出 Pro 预测。
+按宝宝在线学习 MUST 使用支持逐条增量更新的稳定估计器。首训、新增学习与改删重建 MUST 仍走该估计器。系统 MUST NOT 继续用无法在逐条增量下学到历史量级的旧估计器给出 Pro 预测。该估计器 MUST 在现有混合特征与夜间维上保持稳定：出现按小时计的间隔、已过时长或偶发跨很多天的间隔时，首训或重建后仍 MUST 学到与该宝宝历史同一量级的时刻、用时与用量。
 
 #### Scenario: 首训后即可按新估计器推理
 
@@ -750,15 +785,27 @@ Go MUST 作为 Pro pending、alerts、activeEtas 与展示快照的唯一写者�
 - **THEN** 随后推理 MUST 使用该稳定在线估计器
 - **AND** MUST 仍按今日桶返回正 `nextAt`
 
+#### Scenario: 偶发长间隔后仍按稳定估计器出数
+
+- **WHEN** 该宝宝混合窗含偶发跨很多天的间隔，且已完成当前版本首训或重建
+- **THEN** 随后推理 MUST 仍使用该稳定在线估计器
+- **AND** MUST 对仍能给出未来时刻的已发生桶返回正 `nextAt`
+
 ### Requirement: nextAt SHALL 与该桶已观察间隔同一量级
 
-首训或重建后，若该桶历史相邻发生间隔明显长于 1 分钟，推理给出的 `nextAt` MUST 与该桶已观察节律同一量级。系统 MUST NOT 在多个桶上一律给出当前时刻之后整 60 秒。
+首训或重建后，若该桶历史相邻发生间隔明显长于 1 分钟，推理给出的 `nextAt` MUST 与该桶已观察节律同一量级。系统 MUST NOT 在多个桶上一律给出当前时刻之后整 60 秒。系统 MUST NOT 因时刻头爆炸而对多个已发生桶一律省略，也 MUST NOT 给出比 `lastStart` 多数个数量级的 `nextAt`。
 
 #### Scenario: 常规喂养间隔不再是加一分钟
 
 - **WHEN** 该宝宝睡眠或喂养间隔多为数小时，且在线模型已完成首训或重建并推理成功
 - **THEN** 对应桶的 `nextAt` MUST 明显晚于当前时刻之后 60 秒
 - **AND** MUST NOT 对多个桶一律给出当前时刻之后整一分钟
+
+#### Scenario: 重建后喂养睡眠桶重新出现
+
+- **WHEN** 该宝宝喂养或睡眠间隔多为数小时，当前版本模型已按秒级 ML 窗重建并推理成功
+- **THEN** 对应已发生桶 MUST 给出与该节律同一量级的 unix 秒 `nextAt`
+- **AND** MUST NOT 只留下预约项而没有任何机器学习桶
 
 ### Requirement: 非合并 expect SHALL 与已观察用时用量同一量级
 
@@ -912,7 +959,7 @@ When `predict_channel=active`, the service MUST load active-eta from Go and matc
 
 ### Requirement: python-prediction SHALL 提供只读模型运维状态
 
-`python-prediction` MUST 提供按 `deviceNo` 查询的内部只读状态接口，并 MUST 校验与 train/infer 相同的内部密钥。查询 MUST NOT 训练、MUST NOT 推理、MUST NOT 写入或替换模型文件，MUST NOT 创建该宝宝模型目录。`trained` 为真 MUST 表示盘上存在可加载的当前版本在线模型。version 4 及更早的文件 MUST NOT 使 `trained` 为真。
+`python-prediction` MUST 提供按 `deviceNo` 查询的内部只读状态接口，并 MUST 校验与 train/infer 相同的内部密钥。查询 MUST NOT 训练、MUST NOT 推理、MUST NOT 写入或替换模型文件，MUST NOT 创建该宝宝模型目录。`trained` 为真 MUST 表示盘上存在可加载的当前版本在线模型。version 6 及更早的文件 MUST NOT 使 `trained` 为真。
 
 #### Scenario: 无密钥拒绝
 
@@ -927,7 +974,7 @@ When `predict_channel=active`, the service MUST load active-eta from Go and matc
 
 #### Scenario: 旧 MLP 文件不算已完成
 
-- **WHEN** 盘上只有 version 4 间隔头模型文件且只读查询成功
+- **WHEN** 盘上只有 version 6 或更早的在线模型文件且只读查询成功
 - **THEN** `trained` MUST 为假
 - **AND** MUST NOT 因此改写或删除该文件
 
@@ -987,7 +1034,7 @@ When `predict_channel=active`, the service MUST load active-eta from Go and matc
 
 #### Scenario: 旧模型与损坏模型可区分
 
-- **WHEN** 盘上是旧版按桶模型或已作废的 version 4 间隔头模型，或模型文件无法读取
+- **WHEN** 盘上是 version 6 或更早的在线模型，或模型文件无法读取
 - **THEN** 当下原因 MUST 能区分旧模型与无法读取
 - **AND** 中文说明 MUST 分别为运维说明尚未换成当前在线模型，或模型无法读取
 

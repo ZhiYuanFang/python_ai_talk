@@ -351,7 +351,7 @@ SHALL NOT 使用模块级可复用 Annotated 类型别名；SHALL NOT 仅用 `de
 
 ### Requirement: prediction 在线学习内部契约
 
-Go 调用 prediction 学习或推理 MUST 携带 `deviceNo`，并 MUST 区分新增、改删/补记与只读推理。成功响应 MUST 含桶级 `eventId` 与正 `nextAt`，`nextAt` MUST 为与 `startTime` 同格式、同量级的 unix 秒完整时刻。`lastStart` 若出现 MUST 同为 unix 秒。infer 与 deliver 成功 MUST NOT 由 Python 写 Pro Redis。HTTP 失败时 Go MUST 视为重算失败；CUD 后失败时 Pro Redis MUST 保持空，MUST NOT 用基础轨回填。
+Go 调用 prediction 学习或推理 MUST 携带 `deviceNo`，并 MUST 区分新增、改删/补记与只读推理。成功响应 MUST 含桶级 `eventId` 与正 `nextAt`，`nextAt` MUST 为与 `startTime` 同格式、同量级的 unix 秒完整时刻。`lastStart` 若出现 MUST 同为 unix 秒。infer 与 deliver 成功 MUST NOT 由 Python 写 Pro Redis。HTTP 失败时 Go MUST 视为重算失败；CUD 后失败时 Pro Redis MUST 保持空，MUST NOT 用基础轨回填。满门槛且完成当前版本重建后，若已发生非预约桶仍能给出未来时刻，成功响应 MUST 含这些桶的 unix 秒 `nextAt`，MUST NOT 因时刻头爆炸而对它们一律省略。
 
 #### Scenario: 新增通知走增量学习
 
@@ -405,6 +405,12 @@ Go 调用 prediction 学习或推理 MUST 携带 `deviceNo`，并 MUST 区分新
 - **WHEN** infer 或 deliver 成功且某非预约事件带正 `nextAt` 与 `lastStart`
 - **THEN** 二者 MUST 同为与历史 `startTime` 相同量级的 unix 秒
 - **AND** MUST NOT 出现比 `lastStart` 多数个数量级的 `nextAt`
+
+#### Scenario: 重建后成功响应重新带上机器学习时刻
+
+- **WHEN** 该宝宝非预约不少于 30 条，当前版本模型已按秒级 ML 窗重建，且至少一桶已发生非预约仍能给出未来时刻
+- **THEN** infer 或 deliver 成功响应 MUST 含该桶与 `startTime` 同量级的 unix 秒 `nextAt`
+- **AND** MUST NOT 因时刻头爆炸返回空的非预约 `events` 列表
 
 ### Requirement: 内部预测 GET 可选 wxId
 
