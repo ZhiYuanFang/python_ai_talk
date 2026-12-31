@@ -9,6 +9,7 @@
 时刻与用时按小时学习，推理再乘回秒；用量保持 ml。
 时刻头只在该叶自己发生时取样，学习到下一次真实发生的剩余时间，出口还原为 unix 秒。
 推理查询锚为该叶上次开始；过点后仍给出该点，直到该叶再次记下。
+完整推理后再对特征窗抽掉一条重推，给叶子出口补预测原因。
 下一次用时与用量按该叶预测 nextAt 取特征，与训练时的开始钟点对齐。
 特征含最近 32 条混合事件的 id、用量、用时、钟点，以及查询锚时刻。
 不再构造夜间维，也不按 mergePredict 并桶。
@@ -105,6 +106,7 @@ def pin_leaf_ids(
 def _pinned_recent_features(
     history_oldest_first: List[Dict[str, Any]],
     catalog: EventCatalog,
+    pin_ids: Optional[List[int]] = None,
 ) -> List[float]:
     """每个钉扎叶子写最近正用量、最近已结束正用时；缺项填 0。"""
     last_amt: Dict[int, float] = {}
@@ -118,7 +120,8 @@ def _pinned_recent_features(
         if dur > 0:
             last_dur[eid] = float(dur)
     feats: List[float] = []
-    for eid in pin_leaf_ids(catalog, history_oldest_first):
+    ids = list(pin_ids) if pin_ids is not None else pin_leaf_ids(catalog, history_oldest_first)
+    for eid in ids:
         feats.append(float(last_amt.get(eid) or 0.0) / 200.0)
         feats.append(float(last_dur.get(eid) or 0.0) / 3600.0)
     return feats
@@ -279,6 +282,7 @@ def build_features(
     catalog: EventCatalog,
     leaf_id: int,
     query_at: int = 0,
+    pin_ids: Optional[List[int]] = None,
 ) -> np.ndarray:
     """最近 FEATURE_TAPE 条混合事件 + 查询叶子 id + 查询时刻 + 各叶最近用量用时。"""
     tape = int(FEATURE_TAPE) if int(FEATURE_TAPE) > 0 else 32
@@ -310,7 +314,8 @@ def build_features(
         elapsed = float(q - starts[-1])
     feats.append(elapsed / 3600.0)
     # 各用量/用时叶最近已完成量再追加，所有查询叶子共用。
-    feats.extend(_pinned_recent_features(history_oldest_first, catalog))
+    # 抽掉一条再推理时钉扎叶子集合跟完整窗对齐，避免特征长度漂移。
+    feats.extend(_pinned_recent_features(history_oldest_first, catalog, pin_ids=pin_ids))
     return np.array([feats], dtype=float)
 
 
@@ -544,13 +549,14 @@ def _attach_expect(
     ordered: List[Dict[str, Any]],
     leaf_id: int,
     next_at: int,
+    pin_ids: Optional[List[int]] = None,
 ) -> None:
     """按叶子类型挂用量或用时 expect。下一次用量与用时都按预测开始时刻取特征。"""
     etype = catalog.event_type(leaf_id)
     query_at = int(next_at or 0)
     if etype == "time" or (etype != "number" and etype != "one"):
         # 用时头按该次开始钟点训练，下一次用时必须对齐已预测的 nextAt。
-        x_dur = build_features(ordered, catalog, leaf_id, query_at)
+        x_dur = build_features(ordered, catalog, leaf_id, query_at, pin_ids=pin_ids)
         dur = _predict_head(leaf_head(model, "durationByLeaf", leaf_id), x_dur)
         dur_sec = int(round(dur)) if dur and dur > 0 else 0
         if dur_sec > 0 and etype != "one" and is_duration_seconds(dur_sec):
@@ -558,7 +564,7 @@ def _attach_expect(
             item["expectDurationSec"] = dur_sec
     if "expectKind" not in item and etype != "time" and etype != "one":
         # 用量头同样对齐该次预测开始钟点。
-        x_amt = build_features(ordered, catalog, leaf_id, query_at)
+        x_amt = build_features(ordered, catalog, leaf_id, query_at, pin_ids=pin_ids)
         amt = _predict_head(leaf_head(model, "amountByLeaf", leaf_id), x_amt)
         amt_i = round_expect_amount_half_up(amt)
         if amt_i > 0:
@@ -575,12 +581,19 @@ def predict_leaf_duration(
     catalog: EventCatalog,
     leaf_id: int,
     query_at: int,
+    pin_ids: Optional[List[int]] = None,
 ) -> int:
     """进行中 ETA 用：给出该叶子的正用时秒，给不出则 0。"""
     if leaf_id <= 0:
         return 0
     ordered = sort_mixed_oldest_first(rows_newest_first)
-    x_leaf = build_features(ordered, catalog, int(leaf_id), int(query_at or 0))
+    x_leaf = build_features(
+        ordered,
+        catalog,
+        int(leaf_id),
+        int(query_at or 0),
+        pin_ids=pin_ids,
+    )
     dur = _predict_head(leaf_head(model, "durationByLeaf", int(leaf_id)), x_leaf)
     dur_sec = int(round(dur)) if dur and dur > 0 else 0
     if dur_sec > 0 and is_duration_seconds(dur_sec):
@@ -594,12 +607,13 @@ def _predict_leaf_item(
     catalog: EventCatalog,
     leaf_id: int,
     last: Dict[str, Any],
+    pin_ids: Optional[List[int]] = None,
 ) -> Optional[Dict[str, Any]]:
     last_start = _start_time(last)
     if not is_unix_seconds(last_start):
         return None
     # 查询锚钉在该叶上次开始，不再跟墙钟现在走。
-    x = build_features(ordered, catalog, leaf_id, last_start)
+    x = build_features(ordered, catalog, leaf_id, last_start, pin_ids=pin_ids)
     offset = _predict_head(model.get("nextAt") or {}, x)
     if offset is None:
         return None
@@ -620,7 +634,7 @@ def _predict_leaf_item(
         "medianSec": median or (offset_sec if is_duration_seconds(offset_sec) else 0),
         "source": "online-ml",
     }
-    _attach_expect(item, model, catalog, ordered, leaf_id, next_at)
+    _attach_expect(item, model, catalog, ordered, leaf_id, next_at, pin_ids=pin_ids)
     return item
 
 
@@ -663,6 +677,12 @@ def infer_online(
             out["title"] = title
         if leaf_id > 0:
             out["leafEventId"] = leaf_id
+        try:
+            from prediction.reason import attach_leaf_reason
+
+            attach_leaf_reason(out, model, ordered, catalog, leaf_id)
+        except Exception as exc:
+            logger.warning("叶子预测原因计算失败 leaf=%d err=%s", leaf_id, exc)
         events.append(out)
     events.sort(key=lambda x: int(x.get("nextAt") or 0))
     return events

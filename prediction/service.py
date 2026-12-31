@@ -519,6 +519,9 @@ def _decorate_item(
             unit = str(item.get("expectUnit") or "").strip()
             if unit:
                 out["expectUnit"] = unit
+    reason = item.get("reason")
+    if isinstance(reason, dict) and reason:
+        out["reason"] = reason
     return out
 
 
@@ -556,6 +559,18 @@ def _build_active_etas(
         end_at = start + dur
         if is_duration_seconds(dur) and is_unix_seconds(end_at):
             item["expectEndAt"] = end_at
+            try:
+                from prediction.reason import attach_eta_reason
+
+                attach_eta_reason(
+                    item,
+                    model=model,
+                    rows_newest_first=non_appt,
+                    catalog=catalog,
+                    query_at=query_at,
+                )
+            except Exception as exc:
+                logger.warning("进行中 ETA 原因计算失败 leaf=%d err=%s", leaf, exc)
         out.append(item)
     return out
 

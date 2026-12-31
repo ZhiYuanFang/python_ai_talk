@@ -1,0 +1,400 @@
+"""
+抽掉一条再推理的预测原因
+
+业务说明：
+完整推理得到叶子 nextAt / expect 或进行中 ETA 后，对特征窗最近最多 32 条混合记录
+逐条抽掉，用剩余完整窗重算特征并只重推当前叶或当前 ETA。
+影响按差值排序，用户侧只留变化最大的 3 条。
+往常规律用该叶已观察间隔与已观察用时或用量，不改写模型给出的 nextAt 或 expect。
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from prediction.catalog import EventCatalog
+from prediction.samples import (
+    _event_id,
+    _event_number,
+    _history_id,
+    _start_time,
+    sort_mixed_oldest_first,
+)
+from prediction.settings import FEATURE_TAPE
+from prediction.time_units import is_duration_seconds, is_unix_seconds
+from prediction.trainer import (
+    _duration_sec,
+    _median_gap,
+    _predict_leaf_item,
+    pin_leaf_ids,
+    predict_leaf_duration,
+)
+
+logger = logging.getLogger(__name__)
+
+_SHANGHAI = timezone(timedelta(hours=8))
+_TOP_N = 3
+
+
+def _tape_rows(ordered: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    tape = int(FEATURE_TAPE) if int(FEATURE_TAPE) > 0 else 32
+    if tape <= 0:
+        tape = 32
+    return list(ordered[-tape:])
+
+
+def _drop_row(ordered: List[Dict[str, Any]], dropped: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """从完整推理窗去掉这一条，剩余窗再重算特征。"""
+    return [row for row in ordered if row is not dropped]
+
+
+def _last_row_for_leaf(ordered: List[Dict[str, Any]], leaf_id: int) -> Optional[Dict[str, Any]]:
+    last = None
+    for row in ordered:
+        if _event_id(row) == int(leaf_id):
+            last = row
+    return last
+
+
+def _fmt_sec(sec: int) -> str:
+    n = abs(int(sec or 0))
+    if n <= 0:
+        return "0 分钟"
+    hours, rem = divmod(n, 3600)
+    minutes = rem // 60
+    if hours > 0 and minutes > 0:
+        return f"{hours} 小时 {minutes} 分钟"
+    if hours > 0:
+        return f"{hours} 小时"
+    if minutes > 0:
+        return f"{minutes} 分钟"
+    return f"{n} 秒"
+
+
+def _fmt_clock(ts: int) -> str:
+    if not is_unix_seconds(ts):
+        return ""
+    return datetime.fromtimestamp(int(ts), tz=_SHANGHAI).strftime("%m-%d %H:%M")
+
+
+def _observed_median_duration(ordered: List[Dict[str, Any]], leaf_id: int) -> int:
+    vals = [
+        _duration_sec(row)
+        for row in ordered
+        if _event_id(row) == int(leaf_id) and _duration_sec(row) > 0
+    ]
+    if not vals:
+        return 0
+    sec = int(round(float(np.median(np.array(vals, dtype=float)))))
+    return sec if is_duration_seconds(sec) else 0
+
+
+def _observed_median_amount(ordered: List[Dict[str, Any]], leaf_id: int) -> int:
+    vals = [
+        float(_event_number(row))
+        for row in ordered
+        if _event_id(row) == int(leaf_id) and _event_number(row) > 0
+    ]
+    if not vals:
+        return 0
+    amt = int(round(float(np.median(np.array(vals, dtype=float)))))
+    return amt if amt > 0 else 0
+
+
+def _usual_block(
+    model: Dict[str, Any],
+    ordered: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    leaf_id: int,
+) -> Dict[str, Any]:
+    usual: Dict[str, Any] = {}
+    gap = _median_gap(model, leaf_id)
+    if gap > 0 and is_duration_seconds(gap):
+        usual["gapSec"] = gap
+    etype = catalog.event_type(leaf_id)
+    if etype == "time" or (etype != "number" and etype != "one"):
+        dur = _observed_median_duration(ordered, leaf_id)
+        if dur > 0:
+            usual["durationSec"] = dur
+    if etype != "time" and etype != "one":
+        amt = _observed_median_amount(ordered, leaf_id)
+        if amt > 0:
+            usual["amount"] = amt
+            unit = str((model.get("units") or {}).get(str(leaf_id)) or catalog.unit(leaf_id) or "").strip()
+            if unit:
+                usual["unit"] = unit
+    return usual
+
+
+def _influence_identity(row: Dict[str, Any], catalog: EventCatalog) -> Dict[str, Any]:
+    eid = _event_id(row)
+    item: Dict[str, Any] = {
+        "eventId": eid,
+        "startAt": _start_time(row),
+    }
+    hid = _history_id(row)
+    if hid > 0:
+        item["historyId"] = str(hid)
+    title = catalog.title(eid)
+    if title:
+        item["title"] = title
+    return item
+
+
+def _expect_delta(full: Dict[str, Any], loo: Optional[Dict[str, Any]]) -> Tuple[int, int]:
+    full_kind = str(full.get("expectKind") or "").strip()
+    if full_kind == "duration":
+        base = int(full.get("expectDurationSec") or 0)
+        other = int((loo or {}).get("expectDurationSec") or 0) if loo else 0
+        return other - base, 0
+    if full_kind == "amount":
+        base = int(round(float(full.get("expectAmount") or 0)))
+        other = int(round(float((loo or {}).get("expectAmount") or 0))) if loo else 0
+        return 0, other - base
+    return 0, 0
+
+
+def _rank_leaf_influences(cands: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def key(item: Dict[str, Any]) -> Tuple[int, int]:
+        next_delta = abs(int(item.get("nextAtDeltaSec") or 0))
+        expect_delta = abs(int(item.get("expectDurationDeltaSec") or 0)) + abs(
+            int(item.get("expectAmountDelta") or 0)
+        )
+        return (next_delta, expect_delta)
+
+    ranked = sorted(cands, key=key, reverse=True)
+    return ranked[:_TOP_N]
+
+
+def _rank_eta_influences(cands: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def key(item: Dict[str, Any]) -> int:
+        return abs(int(item.get("expectEndAtDeltaSec") or 0)) or abs(
+            int(item.get("expectDurationDeltaSec") or 0)
+        )
+
+    ranked = sorted(cands, key=key, reverse=True)
+    return ranked[:_TOP_N]
+
+
+def _leaf_summary(reason: Dict[str, Any]) -> str:
+    usual = reason.get("usual") or {}
+    conclusion = reason.get("conclusion") or {}
+    bits: List[str] = []
+    gap = int(usual.get("gapSec") or 0)
+    if gap > 0:
+        bits.append(f"往常间隔约 {_fmt_sec(gap)}")
+    dur = int(usual.get("durationSec") or 0)
+    if dur > 0:
+        bits.append(f"已观察用时约 {_fmt_sec(dur)}")
+    amt = int(usual.get("amount") or 0)
+    if amt > 0:
+        unit = str(usual.get("unit") or "").strip()
+        bits.append(f"已观察用量约 {amt}{unit}")
+    usual_text = "，".join(bits) if bits else "往常规律样本不足"
+    next_at = int(conclusion.get("nextAt") or 0)
+    clock = _fmt_clock(next_at)
+    model_gap = int(conclusion.get("gapSec") or 0)
+    concl_bits: List[str] = []
+    if clock:
+        concl_bits.append(f"本次预测 {clock}")
+    if model_gap > 0:
+        concl_bits.append(f"间隔 {_fmt_sec(model_gap)}")
+    kind = str(conclusion.get("expectKind") or "").strip()
+    if kind == "duration":
+        expect_dur = int(conclusion.get("expectDurationSec") or 0)
+        if expect_dur > 0:
+            concl_bits.append(f"用时约 {_fmt_sec(expect_dur)}")
+    elif kind == "amount":
+        expect_amt = int(conclusion.get("expectAmount") or 0)
+        if expect_amt > 0:
+            unit = str(conclusion.get("expectUnit") or "").strip()
+            concl_bits.append(f"用量约 {expect_amt}{unit}")
+    influences = list(reason.get("influences") or [])
+    inf_bits: List[str] = []
+    for inf in influences[:_TOP_N]:
+        title = str(inf.get("title") or inf.get("eventId") or "记录")
+        clock_inf = _fmt_clock(int(inf.get("startAt") or 0))
+        delta = int(inf.get("nextAtDeltaSec") or 0)
+        if inf.get("droppedPoint"):
+            inf_bits.append(f"抽掉 {title} {clock_inf} 后本次点消失".strip())
+        else:
+            sign = "+" if delta > 0 else ""
+            inf_bits.append(f"抽掉 {title} {clock_inf} 后时刻变化 {sign}{delta} 秒".strip())
+    inf_text = "；".join(inf_bits) if inf_bits else "近窗抽掉后变化不明显"
+    concl_text = "，".join(concl_bits) if concl_bits else "本次已给出预测"
+    return f"{usual_text}。影响：{inf_text}。{concl_text}。"
+
+
+def _eta_summary(reason: Dict[str, Any]) -> str:
+    usual = reason.get("usual") or {}
+    conclusion = reason.get("conclusion") or {}
+    dur = int(usual.get("durationSec") or 0)
+    usual_text = f"已观察用时约 {_fmt_sec(dur)}" if dur > 0 else "已观察用时样本不足"
+    end_at = int(conclusion.get("expectEndAt") or 0)
+    clock = _fmt_clock(end_at)
+    expect_dur = int(conclusion.get("expectDurationSec") or 0)
+    concl_bits: List[str] = []
+    if clock:
+        concl_bits.append(f"本次预计 {clock} 结束")
+    if expect_dur > 0:
+        concl_bits.append(f"用时约 {_fmt_sec(expect_dur)}")
+    influences = list(reason.get("influences") or [])
+    inf_bits: List[str] = []
+    for inf in influences[:_TOP_N]:
+        title = str(inf.get("title") or inf.get("eventId") or "记录")
+        clock_inf = _fmt_clock(int(inf.get("startAt") or 0))
+        delta = int(inf.get("expectEndAtDeltaSec") or 0)
+        if inf.get("droppedPoint"):
+            inf_bits.append(f"抽掉 {title} {clock_inf} 后本次结束点消失".strip())
+        else:
+            sign = "+" if delta > 0 else ""
+            inf_bits.append(f"抽掉 {title} {clock_inf} 后结束时刻变化 {sign}{delta} 秒".strip())
+    inf_text = "；".join(inf_bits) if inf_bits else "近窗抽掉后变化不明显"
+    concl_text = "，".join(concl_bits) if concl_bits else "本次已给出预计结束"
+    return f"{usual_text}。影响：{inf_text}。{concl_text}。"
+
+
+def build_leaf_reason(
+    item: Dict[str, Any],
+    model: Dict[str, Any],
+    ordered: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    leaf_id: int,
+) -> Dict[str, Any]:
+    """完整叶子推理之后，按抽掉一条再推理汇总原因。"""
+    pin_ids = pin_leaf_ids(catalog, ordered)
+    full_next = int(item.get("nextAt") or 0)
+    last_start = int(item.get("lastStart") or 0)
+    cands: List[Dict[str, Any]] = []
+    for row in _tape_rows(ordered):
+        remaining = _drop_row(ordered, row)
+        last = _last_row_for_leaf(remaining, leaf_id)
+        loo = None
+        if last is not None:
+            loo = _predict_leaf_item(model, remaining, catalog, leaf_id, last, pin_ids=pin_ids)
+        inf = _influence_identity(row, catalog)
+        if not loo:
+            remain = full_next - last_start if full_next > last_start else full_next
+            inf["nextAtDeltaSec"] = -int(remain or 0)
+            dur_delta, amt_delta = _expect_delta(item, None)
+            inf["expectDurationDeltaSec"] = dur_delta
+            inf["expectAmountDelta"] = amt_delta
+            inf["droppedPoint"] = True
+        else:
+            inf["nextAtDeltaSec"] = int(loo.get("nextAt") or 0) - full_next
+            dur_delta, amt_delta = _expect_delta(item, loo)
+            inf["expectDurationDeltaSec"] = dur_delta
+            inf["expectAmountDelta"] = amt_delta
+            inf["droppedPoint"] = False
+        cands.append(inf)
+    conclusion: Dict[str, Any] = {
+        "nextAt": full_next,
+        "gapSec": (full_next - last_start) if full_next > last_start else 0,
+    }
+    kind = str(item.get("expectKind") or "").strip()
+    if kind == "duration":
+        conclusion["expectKind"] = "duration"
+        conclusion["expectDurationSec"] = int(item.get("expectDurationSec") or 0)
+    elif kind == "amount":
+        conclusion["expectKind"] = "amount"
+        conclusion["expectAmount"] = int(round(float(item.get("expectAmount") or 0)))
+        unit = str(item.get("expectUnit") or "").strip()
+        if unit:
+            conclusion["expectUnit"] = unit
+    reason = {
+        "usual": _usual_block(model, ordered, catalog, leaf_id),
+        "influences": _rank_leaf_influences(cands),
+        "conclusion": conclusion,
+    }
+    reason["summary"] = _leaf_summary(reason)
+    return reason
+
+
+def attach_leaf_reason(
+    item: Dict[str, Any],
+    model: Dict[str, Any],
+    ordered: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    leaf_id: int,
+) -> None:
+    if int(item.get("nextAt") or 0) <= 0:
+        return
+    item["reason"] = build_leaf_reason(item, model, ordered, catalog, leaf_id)
+
+
+def build_eta_reason(
+    *,
+    model: Dict[str, Any],
+    rows_newest_first: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    leaf_id: int,
+    start_at: int,
+    expect_end_at: int,
+    query_at: int,
+) -> Dict[str, Any]:
+    """进行中 ETA 在当前墙钟估时后，按抽掉一条再推理汇总结束原因。"""
+    ordered = sort_mixed_oldest_first(rows_newest_first)
+    pin_ids = pin_leaf_ids(catalog, ordered)
+    full_dur = int(expect_end_at - start_at) if expect_end_at > start_at else 0
+    cands: List[Dict[str, Any]] = []
+    for row in _tape_rows(ordered):
+        remaining = _drop_row(ordered, row)
+        loo_dur = predict_leaf_duration(
+            model,
+            remaining,
+            catalog,
+            leaf_id,
+            query_at,
+            pin_ids=pin_ids,
+        )
+        inf = _influence_identity(row, catalog)
+        if loo_dur <= 0:
+            inf["expectDurationDeltaSec"] = -int(full_dur or 0)
+            inf["expectEndAtDeltaSec"] = -int(full_dur or 0)
+            inf["droppedPoint"] = True
+        else:
+            loo_end = start_at + loo_dur
+            inf["expectDurationDeltaSec"] = int(loo_dur) - int(full_dur)
+            inf["expectEndAtDeltaSec"] = int(loo_end) - int(expect_end_at)
+            inf["droppedPoint"] = False
+        cands.append(inf)
+    usual = _usual_block(model, ordered, catalog, leaf_id)
+    reason = {
+        "usual": usual,
+        "influences": _rank_eta_influences(cands),
+        "conclusion": {
+            "expectEndAt": int(expect_end_at),
+            "expectDurationSec": int(full_dur),
+            "queryAt": int(query_at),
+        },
+    }
+    reason["summary"] = _eta_summary(reason)
+    return reason
+
+
+def attach_eta_reason(
+    item: Dict[str, Any],
+    *,
+    model: Dict[str, Any],
+    rows_newest_first: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    query_at: int,
+) -> None:
+    end_at = int(item.get("expectEndAt") or 0)
+    start_at = int(item.get("startAt") or 0)
+    leaf_id = int(item.get("leafEventId") or 0)
+    if end_at <= 0 or start_at <= 0 or leaf_id <= 0:
+        return
+    item["reason"] = build_eta_reason(
+        model=model,
+        rows_newest_first=rows_newest_first,
+        catalog=catalog,
+        leaf_id=leaf_id,
+        start_at=start_at,
+        expect_end_at=end_at,
+        query_at=query_at,
+    )
