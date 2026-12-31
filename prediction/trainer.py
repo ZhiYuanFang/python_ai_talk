@@ -8,6 +8,7 @@
 首训、维数闸重建、刷新重训与满 24 小时异步重训按当时窗口批量 fit，不再逐条 partial_fit。
 时刻与用时按小时学习，推理再乘回秒；用量保持 ml。
 时刻头在发生后查询点学习到下一次真实发生的剩余时间，出口还原为 unix 秒。
+下一次用时按该叶预测 nextAt 取特征，与训练时的开始钟点对齐。
 特征含最近 32 条混合事件的 id、用量、用时、钟点，以及查询时刻。
 不再构造夜间维，也不按 mergePredict 并桶。
 各用量、用时叶子最近一次已完成量钉在向量末尾，所有查询叶子共用。
@@ -543,18 +544,25 @@ def _attach_expect(
     ordered: List[Dict[str, Any]],
     leaf_id: int,
     query_at: int,
+    duration_query_at: int = 0,
 ) -> None:
-    """按叶子类型挂用量或用时 expect。"""
+    """按叶子类型挂用量或用时 expect。下一次用时用预测开始时刻，用量仍用当前时刻。"""
     etype = catalog.event_type(leaf_id)
-    x_leaf = build_features(ordered, catalog, leaf_id, query_at)
     if etype == "time" or (etype != "number" and etype != "one"):
-        dur = _predict_head(leaf_head(model, "durationByLeaf", leaf_id), x_leaf)
+        # 用时头按该次开始钟点训练，下一次用时必须对齐已预测的 nextAt。
+        dur_at = int(duration_query_at or 0)
+        if dur_at <= 0:
+            dur_at = int(query_at or 0)
+        x_dur = build_features(ordered, catalog, leaf_id, dur_at)
+        dur = _predict_head(leaf_head(model, "durationByLeaf", leaf_id), x_dur)
         dur_sec = int(round(dur)) if dur and dur > 0 else 0
         if dur_sec > 0 and etype != "one" and is_duration_seconds(dur_sec):
             item["expectKind"] = "duration"
             item["expectDurationSec"] = dur_sec
     if "expectKind" not in item and etype != "time" and etype != "one":
-        amt = _predict_head(leaf_head(model, "amountByLeaf", leaf_id), x_leaf)
+        # 用量头本变更仍按当前时刻取特征。
+        x_amt = build_features(ordered, catalog, leaf_id, query_at)
+        amt = _predict_head(leaf_head(model, "amountByLeaf", leaf_id), x_amt)
         amt_i = round_expect_amount_half_up(amt)
         if amt_i > 0:
             item["expectKind"] = "amount"
@@ -615,7 +623,8 @@ def _predict_leaf_item(
         "medianSec": median or (offset_sec if is_duration_seconds(offset_sec) else 0),
         "source": "online-ml",
     }
-    _attach_expect(item, model, catalog, ordered, leaf_id, query_at)
+    # 时刻头已用当前时刻得到 nextAt；下一次用时改按该 nextAt 取特征。
+    _attach_expect(item, model, catalog, ordered, leaf_id, query_at, duration_query_at=next_at)
     return item
 
 
