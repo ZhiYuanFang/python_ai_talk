@@ -7,9 +7,10 @@
 用量、用时样本用该条开始前历史构造特征，不把本条自己的量写入 tape 或钉扎。
 首训、维数闸重建、刷新重训与满 24 小时异步重训按当时窗口批量 fit，不再逐条 partial_fit。
 时刻与用时按小时学习，推理再乘回秒；用量保持 ml。
-时刻头在发生后查询点学习到下一次真实发生的剩余时间，出口还原为 unix 秒。
-下一次用时按该叶预测 nextAt 取特征，与训练时的开始钟点对齐。
-特征含最近 32 条混合事件的 id、用量、用时、钟点，以及查询时刻。
+时刻头只在该叶自己发生时取样，学习到下一次真实发生的剩余时间，出口还原为 unix 秒。
+推理查询锚为该叶上次开始；过点后仍给出该点，直到该叶再次记下。
+下一次用时与用量按该叶预测 nextAt 取特征，与训练时的开始钟点对齐。
+特征含最近 32 条混合事件的 id、用量、用时、钟点，以及查询锚时刻。
 不再构造夜间维，也不按 mergePredict 并桶。
 各用量、用时叶子最近一次已完成量钉在向量末尾，所有查询叶子共用。
 禁止调用亲和算法，禁止 torch。
@@ -389,34 +390,32 @@ def _next_start_after(starts: List[int], query_at: int) -> int:
 def _collect_remaining_samples(
     history_including_now: List[Dict[str, Any]],
     catalog: EventCatalog,
+    leaf_id: int,
     query_at: int,
-    last_map: Dict[str, Any],
     starts_by_leaf: Dict[int, List[int]],
     next_x: List[np.ndarray],
     next_y: List[float],
 ) -> None:
     """
-    在查询锚 t 为每个已发生且后面还会再出现的叶子收集剩余时间样本。
+    只在该叶自己被记下时收集一条剩余时间样本。
 
-    标签是下一次真实 startTime 减查询锚，不是两次发生间隔。
+    查询锚为该条开始时刻；标签是下一次真实 startTime 减该锚。
+    其它叶的发生时刻不再给该叶取样。
     """
-    if not is_unix_seconds(query_at):
+    if leaf_id <= 0 or not is_unix_seconds(query_at):
         return
-    for leaf_id, starts in starts_by_leaf.items():
-        if catalog.is_appointment(leaf_id) or catalog.is_appointment(catalog.root_id(leaf_id)):
-            continue
-        last_start = normalize_prev_start(last_map.get(str(leaf_id)))
-        if last_start <= 0 or last_start > query_at:
-            continue
-        next_start = _next_start_after(starts, query_at)
-        if next_start <= query_at:
-            continue
-        remaining = float(next_start - query_at)
-        if not is_duration_seconds(int(remaining)):
-            continue
-        x = build_features(history_including_now, catalog, leaf_id, query_at)
-        next_x.append(x[0])
-        next_y.append(remaining)
+    if catalog.is_appointment(leaf_id) or catalog.is_appointment(catalog.root_id(leaf_id)):
+        return
+    starts = starts_by_leaf.get(leaf_id) or []
+    next_start = _next_start_after(starts, query_at)
+    if next_start <= query_at:
+        return
+    remaining = float(next_start - query_at)
+    if not is_duration_seconds(int(remaining)):
+        return
+    x = build_features(history_including_now, catalog, leaf_id, query_at)
+    next_x.append(x[0])
+    next_y.append(remaining)
 
 
 def _collect_record(
@@ -431,7 +430,7 @@ def _collect_record(
     收集一条非预约的用量/用时样本，并更新叶子上次发生与观察间隔。
 
     用量、用时特征只用该条开始前历史，不含本条自己的量。
-    时刻头样本改由发生后查询点收集，这里只把相邻发生间隔记入告警用 bucketGaps。
+    时刻头样本改由该叶自己记下时收集，这里只把相邻发生间隔记入告警用 bucketGaps。
     """
     eid = _event_id(row)
     start = _start_time(row)
@@ -495,12 +494,13 @@ def fit_online_model(
             amt_samples,
         )
         history.append(row)
+        # 时刻样本只钉该叶自己的开始时刻，不再用其它叶发生点给它取样。
         query_at = _start_time(row)
         _collect_remaining_samples(
             history,
             catalog,
+            _leaf_key(_event_id(row)),
             query_at,
-            model.setdefault("lastStartByBucket", {}),
             starts_by_leaf,
             next_x,
             next_y,
@@ -543,24 +543,21 @@ def _attach_expect(
     catalog: EventCatalog,
     ordered: List[Dict[str, Any]],
     leaf_id: int,
-    query_at: int,
-    duration_query_at: int = 0,
+    next_at: int,
 ) -> None:
-    """按叶子类型挂用量或用时 expect。下一次用时用预测开始时刻，用量仍用当前时刻。"""
+    """按叶子类型挂用量或用时 expect。下一次用量与用时都按预测开始时刻取特征。"""
     etype = catalog.event_type(leaf_id)
+    query_at = int(next_at or 0)
     if etype == "time" or (etype != "number" and etype != "one"):
         # 用时头按该次开始钟点训练，下一次用时必须对齐已预测的 nextAt。
-        dur_at = int(duration_query_at or 0)
-        if dur_at <= 0:
-            dur_at = int(query_at or 0)
-        x_dur = build_features(ordered, catalog, leaf_id, dur_at)
+        x_dur = build_features(ordered, catalog, leaf_id, query_at)
         dur = _predict_head(leaf_head(model, "durationByLeaf", leaf_id), x_dur)
         dur_sec = int(round(dur)) if dur and dur > 0 else 0
         if dur_sec > 0 and etype != "one" and is_duration_seconds(dur_sec):
             item["expectKind"] = "duration"
             item["expectDurationSec"] = dur_sec
     if "expectKind" not in item and etype != "time" and etype != "one":
-        # 用量头本变更仍按当前时刻取特征。
+        # 用量头同样对齐该次预测开始钟点。
         x_amt = build_features(ordered, catalog, leaf_id, query_at)
         amt = _predict_head(leaf_head(model, "amountByLeaf", leaf_id), x_amt)
         amt_i = round_expect_amount_half_up(amt)
@@ -597,21 +594,21 @@ def _predict_leaf_item(
     catalog: EventCatalog,
     leaf_id: int,
     last: Dict[str, Any],
-    query_at: int,
 ) -> Optional[Dict[str, Any]]:
     last_start = _start_time(last)
     if not is_unix_seconds(last_start):
         return None
-    x = build_features(ordered, catalog, leaf_id, query_at)
+    # 查询锚钉在该叶上次开始，不再跟墙钟现在走。
+    x = build_features(ordered, catalog, leaf_id, last_start)
     offset = _predict_head(model.get("nextAt") or {}, x)
     if offset is None:
         return None
     offset_sec = int(round(offset))
     if offset_sec <= 0:
         return None
-    # 出口还原为 unix 秒；必须仍晚于当前查询时刻，且与 lastStart 同量级。
-    next_at = query_at + offset_sec
-    if next_at <= query_at or not is_unix_seconds(next_at):
+    # 出口还原为 unix 秒；必须晚于该叶 lastStart。已过墙钟仍出口。
+    next_at = last_start + offset_sec
+    if next_at <= last_start or not is_unix_seconds(next_at):
         return None
     median = _median_gap(model, leaf_id)
     if median > 0 and not is_duration_seconds(median):
@@ -623,8 +620,7 @@ def _predict_leaf_item(
         "medianSec": median or (offset_sec if is_duration_seconds(offset_sec) else 0),
         "source": "online-ml",
     }
-    # 时刻头已用当前时刻得到 nextAt；下一次用时改按该 nextAt 取特征。
-    _attach_expect(item, model, catalog, ordered, leaf_id, query_at, duration_query_at=next_at)
+    _attach_expect(item, model, catalog, ordered, leaf_id, next_at)
     return item
 
 
@@ -637,14 +633,11 @@ def infer_online(
     """
     按叶子分别推理并出口。
 
-    无子根用自己的未来时刻；有子时每个能给出未来时刻的叶子各一条。
-    每条保留叶子身份，并显式带 rootEventId。给不出未来时刻则省略该叶。
+    每叶用自己的上次开始做查询锚。有子时每个能给出时刻的叶子各一条。
+    每条保留叶子身份，并显式带 rootEventId。给不出晚于 lastStart 的时刻则省略该叶。
+    now 仅保留调用兼容，时刻推理不再使用墙钟。
     """
-    import time
-
-    query_at = int(now if now is not None else time.time())
-    if not is_unix_seconds(query_at):
-        return []
+    del now
     ordered = sort_mixed_oldest_first(rows_newest_first)
     last_row_by_leaf: Dict[int, Dict[str, Any]] = {}
     for row in ordered:
@@ -653,7 +646,7 @@ def infer_online(
             last_row_by_leaf[leaf_id] = row
     events: List[Dict[str, Any]] = []
     for leaf_id, last in last_row_by_leaf.items():
-        item = _predict_leaf_item(model, ordered, catalog, leaf_id, last, query_at)
+        item = _predict_leaf_item(model, ordered, catalog, leaf_id, last)
         if not item:
             continue
         root_id = catalog.root_id(leaf_id) or leaf_id

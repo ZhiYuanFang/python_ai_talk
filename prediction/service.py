@@ -616,8 +616,9 @@ def infer_device(
             used_current_model = True
 
         # 推理 JSON 含关闭根；推演开关只影响 Go 推送过滤与前端卡面。
+        # 时刻推理钉该叶上次开始；墙钟只留给进行中 ETA 与间隔告警。
         query_at = int(time.time())
-        raw_events = infer_online(model, window, catalog, now=query_at)
+        raw_events = infer_online(model, window, catalog)
         public_events: List[Dict[str, Any]] = []
         for item in raw_events:
             decorated = _decorate_item(item, catalog, int(item.get("eventId") or 0))
