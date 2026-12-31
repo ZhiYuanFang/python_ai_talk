@@ -7,7 +7,8 @@
 用量、用时样本用该条开始前历史构造特征，不把本条自己的量写入 tape 或钉扎。
 首训、维数闸重建、刷新重训与满 24 小时异步重训按当时窗口批量 fit，不再逐条 partial_fit。
 时刻与用时按小时学习，推理再乘回秒；用量保持 ml。
-时刻头只在该叶自己发生时取样，学习到下一次真实发生的剩余时间，出口还原为 unix 秒。
+时刻头在该叶自己发生时取样，并在两次发生之间的其它混合记录上补中间样本。
+中间样本查询锚仍为该叶上次开始，历史含这条中间记录，标签仍是下一次开始减上次开始。
 推理查询锚为该叶上次开始；过点后仍给出该点，直到该叶再次记下。
 完整推理后再对特征窗抽掉一条重推，给叶子出口补预测原因。
 下一次用时与用量按该叶预测 nextAt 取特征，与训练时的开始钟点对齐。
@@ -392,6 +393,16 @@ def _next_start_after(starts: List[int], query_at: int) -> int:
     return int(starts[idx])
 
 
+def _last_start_before(starts: List[int], ts: int) -> int:
+    """该叶在 ts 之前最近一次开始；没有则 0。"""
+    if not starts or ts <= 0:
+        return 0
+    idx = bisect.bisect_left(starts, int(ts))
+    if idx <= 0:
+        return 0
+    return int(starts[idx - 1])
+
+
 def _collect_remaining_samples(
     history_including_now: List[Dict[str, Any]],
     catalog: EventCatalog,
@@ -402,10 +413,10 @@ def _collect_remaining_samples(
     next_y: List[float],
 ) -> None:
     """
-    只在该叶自己被记下时收集一条剩余时间样本。
+    收集一条剩余时间样本。
 
-    查询锚为该条开始时刻；标签是下一次真实 startTime 减该锚。
-    其它叶的发生时刻不再给该叶取样。
+    查询锚为该叶上次开始；标签是下一次真实 startTime 减该锚。
+    自己开始时历史含本行；中间样本历史含之后的其它记录，查询锚仍钉上次开始。
     """
     if leaf_id <= 0 or not is_unix_seconds(query_at):
         return
@@ -423,6 +434,41 @@ def _collect_remaining_samples(
     next_y.append(remaining)
 
 
+def _collect_intermediate_remaining_samples(
+    history_including_now: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    current_leaf: int,
+    event_at: int,
+    starts_by_leaf: Dict[int, List[int]],
+    next_x: List[np.ndarray],
+    next_y: List[float],
+) -> None:
+    """
+    当前行是其它叶时，给已有上次开始的叶子补中间时刻样本。
+
+    查询锚仍为该叶上次开始，不用这条中间记录自己的发生时刻。
+    该叶自己被记下时不走这里，避免和自己开始的样本重复。
+    """
+    if event_at <= 0:
+        return
+    for leaf_id, starts in starts_by_leaf.items():
+        if int(leaf_id) == int(current_leaf):
+            continue
+        last_start = _last_start_before(starts, event_at)
+        if last_start <= 0 or event_at <= last_start:
+            continue
+        # 标签仍是下一次开始减上次开始；已过时长因查询锚等于上次开始而为 0。
+        _collect_remaining_samples(
+            history_including_now,
+            catalog,
+            int(leaf_id),
+            last_start,
+            starts_by_leaf,
+            next_x,
+            next_y,
+        )
+
+
 def _collect_record(
     model: Dict[str, Any],
     history_before: List[Dict[str, Any]],
@@ -435,7 +481,7 @@ def _collect_record(
     收集一条非预约的用量/用时样本，并更新叶子上次发生与观察间隔。
 
     用量、用时特征只用该条开始前历史，不含本条自己的量。
-    时刻头样本改由该叶自己记下时收集，这里只把相邻发生间隔记入告警用 bucketGaps。
+    时刻头样本在写入本行后收集：自己开始一条，其它叶再补中间状态。这里只记告警用间隔。
     """
     eid = _event_id(row)
     start = _start_time(row)
@@ -499,12 +545,22 @@ def fit_online_model(
             amt_samples,
         )
         history.append(row)
-        # 时刻样本只钉该叶自己的开始时刻，不再用其它叶发生点给它取样。
+        # 自己开始时钉该条开始；随后给其它已发生叶补中间样本，查询锚仍是它们的上次开始。
         query_at = _start_time(row)
+        current_leaf = _leaf_key(_event_id(row))
         _collect_remaining_samples(
             history,
             catalog,
-            _leaf_key(_event_id(row)),
+            current_leaf,
+            query_at,
+            starts_by_leaf,
+            next_x,
+            next_y,
+        )
+        _collect_intermediate_remaining_samples(
+            history,
+            catalog,
+            current_leaf,
             query_at,
             starts_by_leaf,
             next_x,
