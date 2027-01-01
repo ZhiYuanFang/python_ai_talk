@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 
 import joblib
 
-from prediction.alerts import build_alerts
+from prediction.alerts import build_progress_alerts
 from prediction.catalog import EventCatalog
 from prediction.go_clients import notify_retrain_done
 from prediction.model_store import (
@@ -485,9 +485,6 @@ def _decorate_item(
     last_start = int(item.get("lastStart") or 0)
     if is_unix_seconds(last_start):
         out["lastStart"] = last_start
-    median = int(item.get("medianSec") or 0)
-    if is_duration_seconds(median):
-        out["medianSec"] = median
     title = str(item.get("title") or catalog.title(eid) or catalog.title(bucket_id) or "").strip()
     if title:
         out["title"] = title
@@ -631,7 +628,7 @@ def infer_device(
             used_current_model = True
 
         # 推理 JSON 含关闭根；推演开关只影响 Go 推送过滤与前端卡面。
-        # 时刻推理钉该叶上次开始；墙钟只留给进行中 ETA 与间隔告警。
+        # 时刻推理钉该叶上次开始。进度告警只在非预约 CUD 时按当时墙钟重算。
         query_at = int(time.time())
         raw_events = infer_online(model, window, catalog)
         public_events: List[Dict[str, Any]] = []
@@ -640,7 +637,9 @@ def infer_device(
             if decorated:
                 public_events.append(decorated)
         public_events.sort(key=lambda x: int(x.get("nextAt") or 0))
-        alerts = build_alerts(raw_events)
+        alerts: List[Dict[str, Any]] = []
+        if mut in _CUD_MUTATIONS:
+            alerts = build_progress_alerts(model, window, catalog, query_at)
         active_etas = _build_active_etas(
             non_appt=window,
             model=model,

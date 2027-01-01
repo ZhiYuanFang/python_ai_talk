@@ -1,47 +1,95 @@
 """
-结构化节律告警
+按根对比今天此刻与模型给出的往常进度
 
 业务说明：
-推理根据预测窗与历史偏差产出 level/eventId/code/message，按 level 降序可排序。
+仅非预约 CUD 时计算。往常进度由进度头给出。
+相对往常上下浮动超过 30% 才提醒关注；次数往常小于 1、用量或用时往常为 0 不警告。
+文案点名判断时刻，不写就医，也不再使用间隔中位。
 """
 
 from __future__ import annotations
 
-import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
+from prediction.catalog import EventCatalog
+from prediction.samples import sort_mixed_oldest_first
+from prediction.time_units import is_unix_seconds
+from prediction.trainer import _shanghai_day_start, predict_usual_progress, progress_until
 
-def build_alerts(events: List[Dict[str, Any]], now: int | None = None) -> List[Dict[str, Any]]:
-    now_ts = int(now if now is not None else time.time())
-    alerts: List[Dict[str, Any]] = []
-    for item in events:
-        eid = int(item.get("eventId") or 0)
-        next_at = int(item.get("nextAt") or 0)
-        last_start = int(item.get("lastStart") or 0)
-        median = int(item.get("medianSec") or 0)
-        title = str(item.get("title") or f"事件{eid}").strip()
-        if eid <= 0 or next_at <= 0:
+_SHANGHAI = timezone(timedelta(hours=8))
+_RATIO = 0.30
+
+
+def _clock_text(ts: int) -> str:
+    if not is_unix_seconds(ts):
+        return ""
+    return datetime.fromtimestamp(int(ts), tz=_SHANGHAI).strftime("%m-%d %H:%M")
+
+
+def _roots(ordered: List[Dict[str, Any]], catalog: EventCatalog) -> List[int]:
+    roots = set()
+    for row in ordered:
+        eid = int(row.get("eventId") or row.get("event_id") or 0)
+        if eid <= 0:
             continue
-        # 过期交给预测卡展示，预警只报尚未到期的节律偏离。
-        if last_start > 0 and median > 0:
-            elapsed = now_ts - last_start
-            if elapsed > int(median * 1.5) and now_ts <= next_at:
-                alerts.append(
-                    {
-                        "level": 2,
-                        "eventId": eid,
-                        "code": "long_gap",
-                        "message": f"{title}间隔明显长于近期节律",
-                    }
-                )
-            elif elapsed > 0 and median > 0 and elapsed < int(median * 0.4):
-                alerts.append(
-                    {
-                        "level": 1,
-                        "eventId": eid,
-                        "code": "short_gap",
-                        "message": f"{title}间隔明显短于近期节律",
-                    }
-                )
+        root = catalog.root_id(eid) or eid
+        if root > 0 and not catalog.is_appointment(root):
+            roots.add(int(root))
+    return sorted(roots)
+
+
+def build_progress_alerts(
+    model: Dict[str, Any],
+    rows_newest_first: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    judged_at: int,
+) -> List[Dict[str, Any]]:
+    """CUD 判断时刻下，按根比较今天现状与往常进度。"""
+    if not is_unix_seconds(judged_at):
+        return []
+    ordered = sort_mixed_oldest_first(rows_newest_first)
+    day_start = _shanghai_day_start(judged_at)
+    clock = _clock_text(judged_at)
+    alerts: List[Dict[str, Any]] = []
+    for root_id in _roots(ordered, catalog):
+        today_count, today_amt, today_dur = progress_until(
+            ordered, catalog, root_id, day_start, int(judged_at)
+        )
+        usual_count, usual_amt, usual_dur = predict_usual_progress(
+            model, ordered, catalog, root_id, int(judged_at)
+        )
+        title = catalog.title(root_id) or f"事件{root_id}"
+        hit = _deviation(today_count, usual_count, kind="count")
+        if hit is None:
+            hit = _deviation(today_amt, usual_amt, kind="amount")
+        if hit is None:
+            hit = _deviation(today_dur, usual_dur, kind="duration")
+        if hit is None:
+            continue
+        high, _kind = hit
+        direction = "偏高" if high else "偏低"
+        alerts.append(
+            {
+                "level": 2 if high else 1,
+                "eventId": root_id,
+                "code": "progress_high" if high else "progress_low",
+                "message": f"依据 {clock}，{title}到该时刻的进度{direction}，请关注{title}",
+                "judgedAt": int(judged_at),
+            }
+        )
     alerts.sort(key=lambda a: (-int(a.get("level") or 0), int(a.get("eventId") or 0)))
     return alerts
+
+
+def _deviation(today: float, usual: float, *, kind: str) -> tuple[bool, str] | None:
+    """超过 30% 返回 (是否偏高, 指标名)。接近 0 的往常进度不警告。"""
+    if kind == "count" and usual < 1:
+        return None
+    if kind != "count" and usual <= 0:
+        return None
+    if usual <= 0:
+        return None
+    if abs(float(today) - float(usual)) / float(usual) <= _RATIO:
+        return None
+    return float(today) > float(usual), kind

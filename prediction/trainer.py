@@ -1,18 +1,18 @@
 """
-按宝宝树模型学习混合历史
+按宝宝学习混合历史：时刻头用线性钟点回归，用量用时与进度头用树模型
 
 业务说明：
 一宝宝一份时刻头；用量头、用时头按叶子分开拟合，标签不再跨叶混尺度。
 各叶用量、用时头仍使用同一套混合特征，能看见其它叶子最近已完成量。
 用量、用时样本用该条开始前历史构造特征，不把本条自己的量写入 tape 或钉扎。
 首训、维数闸重建、刷新重训与满 24 小时异步重训按当时窗口批量 fit，不再逐条 partial_fit。
-时刻与用时按小时学习，推理再乘回秒；用量保持 ml。
+用时按小时学习，推理再乘回秒；用量保持 ml。
+时刻头标签是下一次真实开始相对固定原点的小时，出口直接还原为 unix 秒。
 时刻头在该叶自己发生时取样，并在两次发生之间的其它混合记录上补中间样本。
-中间样本查询锚仍为该叶上次开始，历史含这条中间记录，标签仍是下一次开始减上次开始。
+中间样本查询锚仍为该叶上次开始，历史含这条中间记录，标签仍是下一次完整时刻。
 推理查询锚为该叶上次开始；过点后仍给出该点，直到该叶再次记下。
-完整推理后再对特征窗抽掉一条重推，给叶子出口补预测原因。
-下一次用时与用量按该叶预测 nextAt 取特征，与训练时的开始钟点对齐。
-特征含最近 32 条混合事件的 id、用量、用时、钟点，以及查询锚时刻。
+特征含最近 32 条混合事件的 id、用量、用时、开始钟点，以及查询锚钟点。
+进度头按根学习到某钟点的累计次数、用量或用时。
 不再构造夜间维，也不按 mergePredict 并桶。
 各用量、用时叶子最近一次已完成量钉在向量末尾，所有查询叶子共用。
 禁止调用亲和算法，禁止 torch。
@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import Ridge
 
 from prediction.catalog import EventCatalog
 from prediction.samples import (
@@ -49,15 +50,39 @@ logger = logging.getLogger(__name__)
 
 # 固定东八区，避免 Windows 缺 tzdata 时 ZoneInfo 失败
 _SHANGHAI = timezone(timedelta(hours=8))
+# 时刻编码原点：上海 2020-01-01 00:00。标签是相对该原点的小时，不是剩余秒。
+_CLOCK_EPOCH = int(datetime(2020, 1, 1, tzinfo=_SHANGHAI).timestamp())
 _SLOT = 7
-# 时刻/用时标签按小时学习，出口仍用秒
+# 用时标签按小时学习，出口仍用秒。时刻标签本身已是小时。
 _HOUR_SCALE = 3600.0
+_CLOCK_SCALE = 1.0
 _AMOUNT_SCALE = 1.0
+_PROGRESS_DAYS = 7
 
 
 def _hour_weekday(ts: int) -> Tuple[float, float]:
     dt = datetime.fromtimestamp(int(ts), tz=_SHANGHAI)
     return float(dt.hour), float(dt.weekday())
+
+
+def _clock_hours(ts: int) -> float:
+    """unix 秒换成相对固定原点的小时。无效时刻返回 0。"""
+    if not is_unix_seconds(ts):
+        return 0.0
+    return (int(ts) - int(_CLOCK_EPOCH)) / 3600.0
+
+
+def _unix_from_clock_hours(hours: float) -> int:
+    """相对原点的小时还原为 unix 秒。"""
+    if hours <= 0:
+        return 0
+    return int(_CLOCK_EPOCH) + int(round(float(hours) * 3600.0))
+
+
+def _shanghai_day_start(ts: int) -> int:
+    """该时刻所在上海日历日的 0 点。"""
+    dt = datetime.fromtimestamp(int(ts), tz=_SHANGHAI)
+    return int(datetime(dt.year, dt.month, dt.day, tzinfo=_SHANGHAI).timestamp())
 
 
 def _duration_sec(row: Dict[str, Any]) -> float:
@@ -153,11 +178,13 @@ def _empty_head(scale: float) -> Dict[str, Any]:
 def new_online_model() -> Dict[str, Any]:
     return {
         "version": MODEL_VERSION,
-        "nextAt": _empty_head(_HOUR_SCALE),
+        "nextAt": _empty_head(_CLOCK_SCALE),
         "durationByLeaf": {},
         "amountByLeaf": {},
+        "progressCountByRoot": {},
+        "progressAmountByRoot": {},
+        "progressDurationByRoot": {},
         "lastStartByBucket": {},
-        "bucketGaps": {},
         "lastHistoryId": 0,
         "lastStartTime": 0,
         "units": {},
@@ -172,6 +199,9 @@ def is_online_model(model: Any) -> bool:
         and isinstance(model.get("nextAt"), dict)
         and isinstance(model.get("durationByLeaf"), dict)
         and isinstance(model.get("amountByLeaf"), dict)
+        and isinstance(model.get("progressCountByRoot"), dict)
+        and isinstance(model.get("progressAmountByRoot"), dict)
+        and isinstance(model.get("progressDurationByRoot"), dict)
     )
 
 
@@ -242,34 +272,24 @@ def model_times_are_seconds(model: Any) -> bool:
                 return False
             if prev > 0 and not is_unix_seconds(prev):
                 return False
-    gaps = model.get("bucketGaps") or {}
-    if isinstance(gaps, dict):
-        for arr in gaps.values():
-            for raw in list(arr or []):
-                try:
-                    gap = int(round(float(raw)))
-                except (TypeError, ValueError):
-                    return False
-                if gap > 0 and not is_duration_seconds(gap):
-                    return False
     return True
 
 
-def _slot_features(row: Optional[Dict[str, Any]], prev_start: int, catalog: EventCatalog) -> List[float]:
+def _slot_features(row: Optional[Dict[str, Any]], catalog: EventCatalog) -> List[float]:
+    """一条记录自己的身份、量与开始钟点，不含与上一条的间隔。"""
     if not row:
         return [0.0] * _SLOT
     eid = _event_id(row)
     start = _start_time(row)
-    hour, weekday = _hour_weekday(start)
-    gap = float(start - prev_start) if prev_start > 0 and start > prev_start else 0.0
+    hour, weekday = _hour_weekday(start) if is_unix_seconds(start) else (0.0, 0.0)
     return [
         float(eid) / 10000.0,
         float(catalog.root_id(eid)) / 10000.0,
         float(_event_number(row)) / 200.0,
         float(_duration_sec(row)) / 3600.0,
-        gap / 3600.0,
         hour / 24.0,
         weekday / 7.0,
+        _clock_hours(start) / 1000.0,
     ]
 
 
@@ -290,30 +310,16 @@ def build_features(
     tail = history_oldest_first[-tape:]
     pad = tape - len(tail)
     feats: List[float] = []
-    prev_start = 0
     for _ in range(pad):
         feats.extend([0.0] * _SLOT)
     for row in tail:
-        feats.extend(_slot_features(row, prev_start, catalog))
-        prev_start = _start_time(row) or prev_start
+        feats.extend(_slot_features(row, catalog))
     feats.append(float(leaf_id) / 10000.0)
-    last_gap = 0.0
-    starts = [
-        _start_time(r)
-        for r in history_oldest_first
-        if _leaf_key(_event_id(r)) == int(leaf_id) and _start_time(r) > 0
-    ]
-    if len(starts) >= 2:
-        last_gap = float(starts[-1] - starts[-2])
-    feats.append(last_gap / 3600.0)
     q = int(query_at or 0)
-    qh, qw = _hour_weekday(q) if q > 0 else (0.0, 0.0)
+    qh, qw = _hour_weekday(q) if is_unix_seconds(q) else (0.0, 0.0)
     feats.append(qh / 24.0)
     feats.append(qw / 7.0)
-    elapsed = 0.0
-    if starts and q > starts[-1]:
-        elapsed = float(q - starts[-1])
-    feats.append(elapsed / 3600.0)
+    feats.append(_clock_hours(q))
     # 各用量/用时叶最近已完成量再追加，所有查询叶子共用。
     # 抽掉一条再推理时钉扎叶子集合跟完整窗对齐，避免特征长度漂移。
     feats.extend(_pinned_recent_features(history_oldest_first, catalog, pin_ids=pin_ids))
@@ -326,6 +332,29 @@ def _head_scale(head: Dict[str, Any]) -> float:
     except (TypeError, ValueError):
         scale = 1.0
     return scale if scale > 0 else 1.0
+
+
+def _fit_clock_head(head: Dict[str, Any], xs: List[np.ndarray], ys: List[float]) -> None:
+    """时刻头用可外推的线性回归，直接拟合相对原点的小时。"""
+    if len(xs) < 2 or len(xs) != len(ys):
+        head["fitted"] = False
+        head["n"] = 0
+        head["regressor"] = None
+        return
+    x = np.vstack(xs)
+    y = np.array([float(v) for v in ys], dtype=float)
+    try:
+        model = Ridge(alpha=1.0, random_state=0)
+        model.fit(x, y)
+        head["regressor"] = model
+        head["fitted"] = True
+        head["n"] = len(xs)
+        head["scale"] = _CLOCK_SCALE
+    except Exception as exc:
+        logger.warning("时刻头拟合失败: %s", exc)
+        head["regressor"] = None
+        head["fitted"] = False
+        head["n"] = 0
 
 
 def _fit_head_batch(head: Dict[str, Any], xs: List[np.ndarray], ys: List[float]) -> None:
@@ -361,14 +390,6 @@ def _predict_head(head: Dict[str, Any], x: np.ndarray) -> Optional[float]:
     except Exception as exc:
         logger.warning("树模型头推理失败: %s", exc)
     return None
-
-
-def _remember_gap(model: Dict[str, Any], leaf_id: int, gap: float) -> None:
-    gaps = model.setdefault("bucketGaps", {})
-    key = str(leaf_id)
-    arr = list(gaps.get(key) or [])
-    arr.append(float(gap))
-    gaps[key] = arr[-20:]
 
 
 def _starts_by_leaf(ordered: List[Dict[str, Any]]) -> Dict[int, List[int]]:
@@ -413,9 +434,9 @@ def _collect_remaining_samples(
     next_y: List[float],
 ) -> None:
     """
-    收集一条剩余时间样本。
+    收集一条完整时刻样本。
 
-    查询锚为该叶上次开始；标签是下一次真实 startTime 减该锚。
+    查询锚为该叶上次开始；标签是下一次真实 startTime 相对固定原点的小时。
     自己开始时历史含本行；中间样本历史含之后的其它记录，查询锚仍钉上次开始。
     """
     if leaf_id <= 0 or not is_unix_seconds(query_at):
@@ -424,14 +445,14 @@ def _collect_remaining_samples(
         return
     starts = starts_by_leaf.get(leaf_id) or []
     next_start = _next_start_after(starts, query_at)
-    if next_start <= query_at:
+    if next_start <= query_at or not is_unix_seconds(next_start):
         return
-    remaining = float(next_start - query_at)
-    if not is_duration_seconds(int(remaining)):
+    hours = _clock_hours(next_start)
+    if hours <= 0:
         return
     x = build_features(history_including_now, catalog, leaf_id, query_at)
     next_x.append(x[0])
-    next_y.append(remaining)
+    next_y.append(hours)
 
 
 def _collect_intermediate_remaining_samples(
@@ -457,7 +478,7 @@ def _collect_intermediate_remaining_samples(
         last_start = _last_start_before(starts, event_at)
         if last_start <= 0 or event_at <= last_start:
             continue
-        # 标签仍是下一次开始减上次开始；已过时长因查询锚等于上次开始而为 0。
+        # 标签仍是下一次完整时刻；查询锚仍钉该叶上次开始。
         _collect_remaining_samples(
             history_including_now,
             catalog,
@@ -478,10 +499,10 @@ def _collect_record(
     amt_samples: Dict[int, Tuple[List[np.ndarray], List[float]]],
 ) -> None:
     """
-    收集一条非预约的用量/用时样本，并更新叶子上次发生与观察间隔。
+    收集一条非预约的用量/用时样本，并更新叶子上次发生。
 
     用量、用时特征只用该条开始前历史，不含本条自己的量。
-    时刻头样本在写入本行后收集：自己开始一条，其它叶再补中间状态。这里只记告警用间隔。
+    时刻头样本在写入本行后收集：自己开始一条，其它叶再补中间状态。
     """
     eid = _event_id(row)
     start = _start_time(row)
@@ -489,13 +510,7 @@ def _collect_record(
         return
     leaf_id = _leaf_key(eid)
     last_map = model.setdefault("lastStartByBucket", {})
-    prev = normalize_prev_start(last_map.get(str(leaf_id)))
     hist = list(history_before)
-    if prev > 0 and start > prev:
-        gap = float(start - prev)
-        # 观察间隔只给告警中位，不当作时刻头标签。
-        if is_duration_seconds(int(gap)):
-            _remember_gap(model, leaf_id, gap)
     etype = catalog.event_type(eid)
     dur = _duration_sec(row)
     amt = _event_number(row)
@@ -520,6 +535,175 @@ def _collect_record(
     if start > int(model.get("lastStartTime") or 0):
         model["lastStartTime"] = start
     model["featureDim"] = feature_dim(catalog, hist + [row])
+
+
+def _root_member_ids(catalog: EventCatalog, root_id: int) -> set:
+    """根及其全部后代，供按根合计进度。"""
+    ids = {int(root_id)}
+    stack = list(catalog.children.get(int(root_id)) or [])
+    while stack:
+        child = int(stack.pop())
+        if child in ids:
+            continue
+        ids.add(child)
+        stack.extend(catalog.children.get(child) or [])
+    return ids
+
+
+def _roots_in_history(ordered: List[Dict[str, Any]], catalog: EventCatalog) -> List[int]:
+    roots = set()
+    for row in ordered:
+        eid = _event_id(row)
+        if eid <= 0:
+            continue
+        root = catalog.root_id(eid) or eid
+        if root > 0 and not catalog.is_appointment(root):
+            roots.add(int(root))
+    return sorted(roots)
+
+
+def progress_until(
+    ordered: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    root_id: int,
+    window_start: int,
+    window_end: int,
+) -> Tuple[float, float, float]:
+    """
+    该根在 [window_start, window_end] 内已完成的次数、用量、用时。
+
+    次数和用量按开始时刻落入窗口。用时只计与窗口重叠的已发生时段。
+    进行中且无结束时刻时，用时计到 window_end。
+    """
+    if window_end <= window_start or root_id <= 0:
+        return 0.0, 0.0, 0.0
+    members = _root_member_ids(catalog, root_id)
+    count = 0.0
+    amount = 0.0
+    duration = 0.0
+    for row in ordered:
+        eid = _event_id(row)
+        if eid not in members:
+            continue
+        start = _start_time(row)
+        if not is_unix_seconds(start):
+            continue
+        if window_start <= start <= window_end:
+            count += 1.0
+            amt = _event_number(row)
+            if amt > 0:
+                amount += float(amt)
+        end = _end_time(row)
+        if end <= 0 and catalog.event_type(eid) == "time":
+            # 进行中的用时计到窗口右端；没有结束时刻的用量或一次性事件不记用时。
+            end = int(window_end)
+        if end > start:
+            left = max(int(start), int(window_start))
+            right = min(int(end), int(window_end))
+            if right > left:
+                duration += float(right - left)
+    return count, amount, duration
+
+
+def _closed_day_starts(ordered: List[Dict[str, Any]], today_start: int) -> List[int]:
+    days = set()
+    for row in ordered:
+        start = _start_time(row)
+        if not is_unix_seconds(start):
+            continue
+        day = _shanghai_day_start(start)
+        if day > 0 and day < int(today_start):
+            days.add(day)
+    return sorted(days)
+
+
+def _progress_feature_row(
+    ordered: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    root_id: int,
+    day_start: int,
+    offset_sec: int,
+) -> Tuple[List[float], Tuple[float, float, float]]:
+    """该日从 0 点到 offset 的进度特征，以及该日到该时刻的标签。"""
+    offset = max(0, min(int(offset_sec), 86399))
+    clock = int(day_start) + offset
+    label = progress_until(ordered, catalog, root_id, day_start, clock)
+    prior: List[float] = []
+    for back in range(_PROGRESS_DAYS, 0, -1):
+        prev_day = int(day_start) - back * 86400
+        count, amount, duration = progress_until(
+            ordered, catalog, root_id, prev_day, prev_day + offset
+        )
+        prior.extend([count / 20.0, amount / 2000.0, duration / 86400.0])
+    hour, weekday = _hour_weekday(clock)
+    feats = [float(root_id) / 10000.0, hour / 24.0, weekday / 7.0]
+    feats.extend(prior)
+    return feats, label
+
+
+def _fit_progress_heads(model: Dict[str, Any], ordered: List[Dict[str, Any]], catalog: EventCatalog) -> None:
+    """用今天之前的闭合日，按根学习到某小时的累计进度。"""
+    if not ordered:
+        return
+    latest = max(_start_time(row) for row in ordered)
+    if not is_unix_seconds(latest):
+        return
+    today = _shanghai_day_start(latest)
+    days = _closed_day_starts(ordered, today)
+    roots = _roots_in_history(ordered, catalog)
+    count_x: Dict[int, List[np.ndarray]] = {}
+    count_y: Dict[int, List[float]] = {}
+    amt_x: Dict[int, List[np.ndarray]] = {}
+    amt_y: Dict[int, List[float]] = {}
+    dur_x: Dict[int, List[np.ndarray]] = {}
+    dur_y: Dict[int, List[float]] = {}
+    for day in days:
+        for hour in range(24):
+            for root_id in roots:
+                feats, (count, amount, duration) = _progress_feature_row(
+                    ordered, catalog, root_id, day, hour * 3600
+                )
+                row_x = np.array(feats, dtype=float)
+                count_x.setdefault(root_id, []).append(row_x)
+                count_y.setdefault(root_id, []).append(count)
+                if amount > 0:
+                    amt_x.setdefault(root_id, []).append(row_x)
+                    amt_y.setdefault(root_id, []).append(amount)
+                if duration > 0:
+                    dur_x.setdefault(root_id, []).append(row_x)
+                    dur_y.setdefault(root_id, []).append(duration)
+    for root_id, xs in count_x.items():
+        head = _empty_head(1.0)
+        _fit_head_batch(head, xs, count_y[root_id])
+        model["progressCountByRoot"][str(root_id)] = head
+    for root_id, xs in amt_x.items():
+        head = _empty_head(1.0)
+        _fit_head_batch(head, xs, amt_y[root_id])
+        model["progressAmountByRoot"][str(root_id)] = head
+    for root_id, xs in dur_x.items():
+        head = _empty_head(1.0)
+        _fit_head_batch(head, xs, [v / 3600.0 for v in dur_y[root_id]])
+        model["progressDurationByRoot"][str(root_id)] = head
+
+
+def predict_usual_progress(
+    model: Dict[str, Any],
+    ordered: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    root_id: int,
+    judged_at: int,
+) -> Tuple[float, float, float]:
+    """模型给出该根在近 7 个闭合日、到 judged_at 同一小时的往常进度。"""
+    if root_id <= 0 or not is_unix_seconds(judged_at):
+        return 0.0, 0.0, 0.0
+    day_start = _shanghai_day_start(judged_at)
+    offset = int(judged_at) - int(day_start)
+    feats, _label = _progress_feature_row(ordered, catalog, root_id, day_start, offset)
+    x = np.array([feats], dtype=float)
+    count = _predict_head(leaf_head(model, "progressCountByRoot", root_id), x) or 0.0
+    amount = _predict_head(leaf_head(model, "progressAmountByRoot", root_id), x) or 0.0
+    duration_hours = _predict_head(leaf_head(model, "progressDurationByRoot", root_id), x) or 0.0
+    return float(count), float(amount), float(duration_hours) * 3600.0
 
 
 def fit_online_model(
@@ -566,7 +750,8 @@ def fit_online_model(
             next_x,
             next_y,
         )
-    _fit_head_batch(model["nextAt"], next_x, next_y)
+    _fit_clock_head(model["nextAt"], next_x, next_y)
+    _fit_progress_heads(model, ordered, catalog)
     duration_by_leaf: Dict[str, Any] = {}
     for leaf_id, (xs, ys) in dur_samples.items():
         head = _empty_head(_HOUR_SCALE)
@@ -589,13 +774,6 @@ def fit_online_model(
         int(model.get("lastHistoryId") or 0),
     )
     return model
-
-
-def _median_gap(model: Dict[str, Any], leaf_id: int) -> int:
-    arr = list((model.get("bucketGaps") or {}).get(str(leaf_id)) or [])
-    if not arr:
-        return 0
-    return int(round(float(np.median(np.array(arr, dtype=float)))))
 
 
 def _attach_expect(
@@ -668,26 +846,18 @@ def _predict_leaf_item(
     last_start = _start_time(last)
     if not is_unix_seconds(last_start):
         return None
-    # 查询锚钉在该叶上次开始，不再跟墙钟现在走。
+    # 查询锚钉在该叶上次开始。时刻头直接给出下一次完整时刻。
     x = build_features(ordered, catalog, leaf_id, last_start, pin_ids=pin_ids)
-    offset = _predict_head(model.get("nextAt") or {}, x)
-    if offset is None:
+    hours = _predict_head(model.get("nextAt") or {}, x)
+    if hours is None:
         return None
-    offset_sec = int(round(offset))
-    if offset_sec <= 0:
-        return None
-    # 出口还原为 unix 秒；必须晚于该叶 lastStart。已过墙钟仍出口。
-    next_at = last_start + offset_sec
+    next_at = _unix_from_clock_hours(hours)
     if next_at <= last_start or not is_unix_seconds(next_at):
         return None
-    median = _median_gap(model, leaf_id)
-    if median > 0 and not is_duration_seconds(median):
-        median = 0
     item: Dict[str, Any] = {
         "eventId": leaf_id,
         "nextAt": next_at,
         "lastStart": last_start,
-        "medianSec": median or (offset_sec if is_duration_seconds(offset_sec) else 0),
         "source": "online-ml",
     }
     _attach_expect(item, model, catalog, ordered, leaf_id, next_at, pin_ids=pin_ids)

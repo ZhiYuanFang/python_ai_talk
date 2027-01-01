@@ -77,8 +77,8 @@ RETRAIN_AFTER_SEC = 86400
 # 混合特征历史槽条数：容量上限，不是昼夜规则
 FEATURE_TAPE = 32
 LIST_PAGE_SIZE = 100
-# 时刻样本改为覆盖该叶发生与 lastStart 中间状态后作废 version 12；仅当前版本可推理
-MODEL_VERSION = 13
+# 时刻头改为直接学习完整时刻、特征去掉间隔、并增加进度头后作废 version 13
+MODEL_VERSION = 14
 # 兼容旧引用：门槛仍是 30 条合计，不再表示按桶窗口
 SAMPLE_WINDOW = MIN_NON_APPT
 # 延时插件可表达的最大 delay（毫秒）
