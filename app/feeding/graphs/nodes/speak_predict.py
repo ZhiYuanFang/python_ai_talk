@@ -4,6 +4,7 @@
 业务说明：
 Go active-eta / imminent 命中 → 保留模板 clock/remain；
 active 无正 expectEndAt 仍播进行中，MUST NOT 编造结束钟点。
+问下一次时若该根正在进行，改按进行中回答，MUST NOT 用冷路径编造下一次开始。
 imminent 名称优先 title；根名可经 parentEventName 反推（对齐 Go predict-merge-predict-contract）。
 miss 或命中事件 isAppointment → 冷路径：近 7 日算法（或预约约定）+ 语境史 compact + LLM；
 预约仅看该事件自身字段（对齐 Go），不按根/子树聚合；
@@ -246,6 +247,49 @@ def _kin_predict_anchor(
     return anchor, str((parent or {}).get("event_name") or "").strip()
 
 
+def _answer_when_from_active_item(
+    active_item: Dict[str, Any],
+    event_name: str,
+    time_answer: str,
+) -> str:
+    """进行中 ETA 命中后的何时回答：有正结束用结束模板，否则只说正在进行。"""
+    speak_name = pending_speak_name(active_item, event_name) or event_name
+    end_at = read_positive_expect_end(active_item)
+    if end_at is not None:
+        return format_predict_answer(
+            anchor_unix=end_at,
+            time_answer=time_answer,
+            predict_channel="active",
+            event_name=speak_name,
+        )
+    return format_active_in_progress_answer(speak_name)
+
+
+async def _match_in_progress_eta(
+    *,
+    device_no: str,
+    event_id: str,
+    event_name: str,
+    full_events: List[Dict[str, Any]],
+    wx_id: int,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """拉取进行中 ETA，并按叶子、根匹配当前所问事件。"""
+    eta_items = await http_client.get_predict_active_eta(
+        device_no, wx_id=wx_id if wx_id > 0 else None
+    )
+    active_item = match_active_item(event_id, eta_items, full_events)
+    speak_name = event_name
+    if active_item is None:
+        active_item, kin_name = _kin_predict_active_item(
+            event_id=event_id,
+            full_events=full_events,
+            eta_items=eta_items,
+        )
+        if kin_name:
+            speak_name = kin_name
+    return active_item, speak_name
+
+
 def _guard_no_history_duration(content: str, fallback: str) -> str:
     """防御：降级文案不得带查史完成句特征。"""
     if "上一次" in content and "用时" in content:
@@ -328,62 +372,66 @@ async def speak_predict(state: Any) -> Dict[str, Any]:
         try:
             if channel == "active":
                 # active：先整条命中；有正结束用模板，无结束走进行中降级（不编造钟点）
-                eta_items = await http_client.get_predict_active_eta(
-                    device_no, wx_id=wx_id if wx_id > 0 else None
+                active_item, speak_name = await _match_in_progress_eta(
+                    device_no=device_no,
+                    event_id=eid,
+                    event_name=ename,
+                    full_events=full_events,
+                    wx_id=wx_id,
                 )
-                active_item = match_active_item(eid, eta_items, full_events)
-                if active_item is None:
-                    active_item, kin_name = _kin_predict_active_item(
-                        event_id=eid,
-                        full_events=full_events,
-                        eta_items=eta_items,
-                    )
-                    if kin_name:
-                        ename = kin_name
+                if speak_name:
+                    ename = speak_name
                 if active_item is not None:
-                    speak_name = pending_speak_name(active_item, ename) or ename
-                    end_at = read_positive_expect_end(active_item)
-                    if end_at is not None:
+                    content = _answer_when_from_active_item(
+                        active_item, ename, time_answer
+                    )
+            else:
+                # 问下一次时先看该根是否进行中，避免旧 pending 仍说出下次开始。
+                active_item, speak_name = await _match_in_progress_eta(
+                    device_no=device_no,
+                    event_id=eid,
+                    event_name=ename,
+                    full_events=full_events,
+                    wx_id=wx_id,
+                )
+                if speak_name:
+                    ename = speak_name
+                if active_item is not None:
+                    content = _answer_when_from_active_item(
+                        active_item, ename, time_answer
+                    )
+                # next：eventId 优先，根名可经 parentEventName 反推（见 match_imminent_item）
+                if content is None:
+                    pending = await http_client.get_predict_imminent_pending(
+                        device_no, wx_id=wx_id if wx_id > 0 else None
+                    )
+                    next_item = match_imminent_item(eid, pending, full_events)
+                    anchor: Optional[int] = None
+                    if next_item is not None:
+                        anchor = _parse_unix_sec(
+                            next_item.get("nextAt") or next_item.get("next_at")
+                        )
+                        ename = pending_speak_name(next_item, ename) or ename
+                    # 问根已按 rootEventId 取最近叶；问叶子未命中不得回落到父根或兄弟叶。
+                    if anchor is None and is_parent_event(eid, full_events):
+                        kin_anchor, kin_name = _kin_predict_anchor(
+                            event_id=eid,
+                            full_events=full_events,
+                            channel=channel,
+                            eta_items=None,
+                            pending=pending,
+                        )
+                        if kin_anchor is not None:
+                            anchor = kin_anchor
+                            if kin_name:
+                                ename = kin_name
+                    if anchor is not None:
                         content = format_predict_answer(
-                            anchor_unix=end_at,
+                            anchor_unix=anchor,
                             time_answer=time_answer,
                             predict_channel=channel,
-                            event_name=speak_name,
+                            event_name=ename,
                         )
-                    else:
-                        content = format_active_in_progress_answer(speak_name)
-            else:
-                # next：eventId 优先，根名可经 parentEventName 反推（见 match_imminent_item）
-                pending = await http_client.get_predict_imminent_pending(
-                    device_no, wx_id=wx_id if wx_id > 0 else None
-                )
-                next_item = match_imminent_item(eid, pending, full_events)
-                anchor: Optional[int] = None
-                if next_item is not None:
-                    anchor = _parse_unix_sec(
-                        next_item.get("nextAt") or next_item.get("next_at")
-                    )
-                    ename = pending_speak_name(next_item, ename) or ename
-                # 问根已按 rootEventId 取最近叶；问叶子未命中不得回落到父根或兄弟叶。
-                if anchor is None and is_parent_event(eid, full_events):
-                    kin_anchor, kin_name = _kin_predict_anchor(
-                        event_id=eid,
-                        full_events=full_events,
-                        channel=channel,
-                        eta_items=None,
-                        pending=pending,
-                    )
-                    if kin_anchor is not None:
-                        anchor = kin_anchor
-                        if kin_name:
-                            ename = kin_name
-                if anchor is not None:
-                    content = format_predict_answer(
-                        anchor_unix=anchor,
-                        time_answer=time_answer,
-                        predict_channel=channel,
-                        event_name=ename,
-                    )
         except Exception as exc:
             logger.warning(
                 "预测拉数失败，转兜底: channel=%s device_no=%s err=%s",
@@ -399,6 +447,36 @@ async def speak_predict(state: Any) -> Dict[str, Any]:
                 "intent_result": IntentResult.model_validate(intent),
                 "response": content,
             }
+        # pending 未命中时再确认是否进行中，避免冷路径编造下一次开始。
+        if channel == "next":
+            try:
+                active_item, speak_name = await _match_in_progress_eta(
+                    device_no=device_no,
+                    event_id=eid,
+                    event_name=ename,
+                    full_events=full_events,
+                    wx_id=wx_id,
+                )
+                if speak_name:
+                    ename = speak_name
+                if active_item is not None:
+                    content = _answer_when_from_active_item(
+                        active_item, ename, time_answer
+                    )
+                    content = _guard_no_history_duration(
+                        content, uncertainty_message(ename)
+                    )
+                    intent["content"] = content
+                    return {
+                        "intent_result": IntentResult.model_validate(intent),
+                        "response": content,
+                    }
+            except Exception as exc:
+                logger.warning(
+                    "进行中 ETA 复核失败: device_no=%s err=%s",
+                    device_no,
+                    exc,
+                )
 
     # 用量/用时先读 Go 的该格；没有再进近 7 日。预约不走这里
     if (

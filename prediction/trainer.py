@@ -11,6 +11,7 @@
 时刻头在该叶自己发生时取样，并在两次发生之间、对该叶可见的其它记录上补中间样本。
 中间样本查询锚仍为该叶上次开始，历史含这条中间记录，标签仍是下一次完整时刻。
 推理查询锚为该叶上次开始；过点不足 2 小时仍给出该点，满 2 小时且未超过 12 小时则改猜下一次，原猜点超过 12 小时则省略该叶。
+非预约根下若有进行中用时，该根全部叶子都不给下次时刻。
 特征含该叶可见事件最近 32 条的 id、用量、用时、开始钟点，以及查询锚钟点。
 可见集合为该叶自身加上目录里「影响本事件的事件」；空名单只看自身。
 进度头按根学习到某钟点的累计次数、用量或用时。
@@ -914,6 +915,36 @@ def _skip_overdue_next_at(next_at: int, now: int) -> bool:
     return int(next_at) <= int(now) - _SKIP_OVERDUE_SEC
 
 
+def _in_progress_root_ids(
+    ordered: List[Dict[str, Any]],
+    catalog: EventCatalog,
+) -> set:
+    """
+    收集当前有进行中用时的非预约根。
+
+    进行中指用量为 0 且结束时刻未设。预约根不纳入。
+    """
+    roots = set()
+    for row in ordered:
+        if is_infer_virtual_row(row):
+            continue
+        if _event_number(row) != 0:
+            continue
+        if _end_time(row) > 0:
+            continue
+        start = _start_time(row)
+        if not is_unix_seconds(start):
+            continue
+        leaf_id = _leaf_key(_event_id(row))
+        if leaf_id <= 0:
+            continue
+        root_id = catalog.root_id(leaf_id) or leaf_id
+        if catalog.is_appointment(leaf_id) or catalog.is_appointment(root_id):
+            continue
+        roots.add(int(root_id))
+    return roots
+
+
 def _virtual_skip_row(leaf_id: int, next_at: int) -> Dict[str, Any]:
     """推理期虚拟上次开始：开始时刻为被跳过的猜点，用量与用时留空。"""
     return {
@@ -979,10 +1010,12 @@ def infer_online(
     每叶用自己的上次开始做查询锚。有子时每个能给出时刻的叶子各一条。
     每条保留叶子身份，并显式带 rootEventId。给不出晚于 lastStart 的时刻则省略该叶。
     原猜点超过 12 小时省略；满 2 小时且未超过 12 小时则改猜下一次。now 同时用于过期窗口与原因日界。
+    非预约根下若有进行中用时，该根全部叶子跳过下次出口，含同根未在计时的叶子。
     """
     query_now = _infer_now(now)
     ordered = sort_mixed_oldest_first(rows_newest_first)
     pin_ids = pin_leaf_ids(catalog, ordered)
+    in_progress_roots = _in_progress_root_ids(ordered, catalog)
     last_row_by_leaf: Dict[int, Dict[str, Any]] = {}
     for row in ordered:
         leaf_id = _leaf_key(_event_id(row))
@@ -990,12 +1023,15 @@ def infer_online(
             last_row_by_leaf[leaf_id] = row
     events: List[Dict[str, Any]] = []
     for leaf_id, last in last_row_by_leaf.items():
+        root_id = catalog.root_id(leaf_id) or leaf_id
+        is_appt = catalog.is_appointment(leaf_id) or catalog.is_appointment(root_id)
+        # 进行中根先省略，不再走 12 小时闸或 2 小时改猜。
+        if not is_appt and int(root_id) in in_progress_roots:
+            continue
         item = _predict_leaf_item(model, ordered, catalog, leaf_id, last, pin_ids=pin_ids)
         if not item:
             continue
-        root_id = catalog.root_id(leaf_id) or leaf_id
         reason_ordered = ordered
-        is_appt = catalog.is_appointment(leaf_id) or catalog.is_appointment(root_id)
         orig_next = int(item.get("nextAt") or 0)
         # 12 小时省略看原猜点；超过则不改猜。预约不套过点闸。
         if not is_appt and _stale_overdue_next_at(orig_next, query_now):

@@ -618,6 +618,7 @@ def infer_device(
 
         # 推理 JSON 含全部已发生叶；本机推演开关只影响客户端卡面。
         # 时刻推理钉该叶上次开始。原猜点超过 12 小时省略；满 2 小时则改猜下一次。
+        # 非预约根下有进行中用时时，该根全部叶子不给下次时刻；进行中 ETA 仍单独给出。
         # 进度告警只在非预约 CUD 时按当时墙钟重算。
         query_at = int(time.time())
         raw_events = infer_online(model, window, catalog, now=query_at)
