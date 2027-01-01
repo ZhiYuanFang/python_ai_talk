@@ -213,17 +213,6 @@ def _schedule_async_retrain(device_no: str) -> bool:
     return True
 
 
-def _head_updates(model: Dict[str, Any], key: str) -> int:
-    """读取在线模型某一头的更新次数。"""
-    head = model.get(key)
-    if not isinstance(head, dict):
-        return 0
-    try:
-        return max(0, int(head.get("n") or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
 def _empty_health() -> Dict[str, int]:
     return {
         "intervalUpdates": 0,
@@ -303,7 +292,7 @@ def _inspect_disk(device_no: str) -> Dict[str, Any]:
     last_id = int(model.get("lastHistoryId") or meta.get("lastLearnedHistoryId") or 0)
     last_start = int(model.get("lastStartTime") or meta.get("lastLearnedStartTime") or 0)
     health = {
-        "intervalUpdates": _head_updates(model, "nextAt"),
+        "intervalUpdates": sum_leaf_head_n(model, "nextAtByLeaf"),
         "durationUpdates": sum_leaf_head_n(model, "durationByLeaf"),
         "amountUpdates": sum_leaf_head_n(model, "amountByLeaf"),
         "lastLearnedHistoryId": last_id,

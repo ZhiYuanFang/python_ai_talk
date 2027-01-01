@@ -2,7 +2,7 @@
 按宝宝学习混合历史：时刻头用线性钟点回归，用量用时与进度头用树模型
 
 业务说明：
-一宝宝一份时刻头；用量头、用时头按叶子分开拟合，标签不再跨叶混尺度。
+时刻头、用量头、用时头都按叶子分开拟合，标签不再跨叶混尺度。
 各叶用量、用时头按该叶可见集合构造特征；钉扎槽全局共用，不可见事件填 0。
 用量、用时样本用该条开始前历史构造特征，不把本条自己的量写入 tape 或钉扎。
 首训、维数闸重建、刷新重训与满 24 小时异步重训按当时窗口批量 fit，不再逐条 partial_fit。
@@ -187,7 +187,7 @@ def _empty_head(scale: float) -> Dict[str, Any]:
 def new_online_model() -> Dict[str, Any]:
     return {
         "version": MODEL_VERSION,
-        "nextAt": _empty_head(_CLOCK_SCALE),
+        "nextAtByLeaf": {},
         "durationByLeaf": {},
         "amountByLeaf": {},
         "progressCountByRoot": {},
@@ -205,7 +205,7 @@ def is_online_model(model: Any) -> bool:
     return (
         isinstance(model, dict)
         and int(model.get("version") or 0) == int(MODEL_VERSION)
-        and isinstance(model.get("nextAt"), dict)
+        and isinstance(model.get("nextAtByLeaf"), dict)
         and isinstance(model.get("durationByLeaf"), dict)
         and isinstance(model.get("amountByLeaf"), dict)
         and isinstance(model.get("progressCountByRoot"), dict)
@@ -215,7 +215,7 @@ def is_online_model(model: Any) -> bool:
 
 
 def leaf_head(model: Dict[str, Any], kind: str, leaf_id: int) -> Dict[str, Any]:
-    """按叶取用量或用时头；缺项视为未拟合。"""
+    """按叶取时刻、用量或用时头；缺项视为未拟合。"""
     bucket = model.get(kind) if isinstance(model, dict) else None
     if not isinstance(bucket, dict):
         return {}
@@ -447,11 +447,10 @@ def _collect_remaining_samples(
     leaf_id: int,
     query_at: int,
     starts_by_leaf: Dict[int, List[int]],
-    next_x: List[np.ndarray],
-    next_y: List[float],
+    next_samples: Dict[int, Tuple[List[np.ndarray], List[float]]],
 ) -> None:
     """
-    收集一条完整时刻样本。
+    收集一条完整时刻样本，写入该叶自己的列表。
 
     查询锚为该叶上次开始；标签是下一次真实 startTime 相对固定原点的小时。
     自己开始时历史含本行；中间样本历史含之后的其它记录，查询锚仍钉上次开始。
@@ -468,8 +467,9 @@ def _collect_remaining_samples(
     if hours <= 0:
         return
     x = build_features(history_including_now, catalog, leaf_id, query_at)
-    next_x.append(x[0])
-    next_y.append(hours)
+    bucket = next_samples.setdefault(int(leaf_id), ([], []))
+    bucket[0].append(x[0])
+    bucket[1].append(hours)
 
 
 def _collect_intermediate_remaining_samples(
@@ -478,14 +478,14 @@ def _collect_intermediate_remaining_samples(
     current_leaf: int,
     event_at: int,
     starts_by_leaf: Dict[int, List[int]],
-    next_x: List[np.ndarray],
-    next_y: List[float],
+    next_samples: Dict[int, Tuple[List[np.ndarray], List[float]]],
 ) -> None:
     """
     当前行是其它叶时，给已有上次开始的叶子补中间时刻样本。
 
     查询锚仍为该叶上次开始，不用这条中间记录自己的发生时刻。
     该叶自己被记下时不走这里，避免和自己开始的样本重复。
+    当前行对该叶不可见时不补中间样本。
     """
     if event_at <= 0:
         return
@@ -504,8 +504,7 @@ def _collect_intermediate_remaining_samples(
             int(leaf_id),
             last_start,
             starts_by_leaf,
-            next_x,
-            next_y,
+            next_samples,
         )
 
 
@@ -733,8 +732,7 @@ def fit_online_model(
     model = new_online_model()
     ordered = sort_mixed_oldest_first(rows_newest_first)
     history: List[Dict[str, Any]] = []
-    next_x: List[np.ndarray] = []
-    next_y: List[float] = []
+    next_samples: Dict[int, Tuple[List[np.ndarray], List[float]]] = {}
     dur_samples: Dict[int, Tuple[List[np.ndarray], List[float]]] = {}
     amt_samples: Dict[int, Tuple[List[np.ndarray], List[float]]] = {}
     starts_by_leaf = _starts_by_leaf(ordered)
@@ -757,8 +755,7 @@ def fit_online_model(
             current_leaf,
             query_at,
             starts_by_leaf,
-            next_x,
-            next_y,
+            next_samples,
         )
         _collect_intermediate_remaining_samples(
             history,
@@ -766,10 +763,14 @@ def fit_online_model(
             current_leaf,
             query_at,
             starts_by_leaf,
-            next_x,
-            next_y,
+            next_samples,
         )
-    _fit_clock_head(model["nextAt"], next_x, next_y)
+    next_at_by_leaf: Dict[str, Any] = {}
+    for leaf_id, (xs, ys) in next_samples.items():
+        head = _empty_head(_CLOCK_SCALE)
+        _fit_clock_head(head, xs, ys)
+        next_at_by_leaf[str(leaf_id)] = head
+    model["nextAtByLeaf"] = next_at_by_leaf
     _fit_progress_heads(model, ordered, catalog)
     duration_by_leaf: Dict[str, Any] = {}
     for leaf_id, (xs, ys) in dur_samples.items():
@@ -787,7 +788,7 @@ def fit_online_model(
     logger.info(
         "首训/重建完成 n=%d nextAtN=%d durationN=%d amountN=%d lastId=%d",
         len(ordered),
-        int(model["nextAt"].get("n") or 0),
+        sum_leaf_head_n(model, "nextAtByLeaf"),
         sum_leaf_head_n(model, "durationByLeaf"),
         sum_leaf_head_n(model, "amountByLeaf"),
         int(model.get("lastHistoryId") or 0),
@@ -865,9 +866,9 @@ def _predict_leaf_item(
     last_start = _start_time(last)
     if not is_unix_seconds(last_start):
         return None
-    # 查询锚钉在该叶上次开始。时刻头直接给出下一次完整时刻。
+    # 查询锚钉在该叶上次开始。该叶自己的时刻头直接给出下一次完整时刻。
     x = build_features(ordered, catalog, leaf_id, last_start, pin_ids=pin_ids)
-    hours = _predict_head(model.get("nextAt") or {}, x)
+    hours = _predict_head(leaf_head(model, "nextAtByLeaf", leaf_id), x)
     if hours is None:
         return None
     next_at = _unix_from_clock_hours(hours)
