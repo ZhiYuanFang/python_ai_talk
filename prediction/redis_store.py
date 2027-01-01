@@ -43,10 +43,6 @@ def pro_display_key(device_no: str) -> str:
     return f"voice:predict:prodisplay:{_normalize_segment(device_no)}"
 
 
-def forecast_off_key(device_no: str) -> str:
-    return f"voice:predict:forecastoff:{_normalize_segment(device_no)}"
-
-
 def _parse_cluster_nodes(url: str) -> tuple[list[ClusterNode], Optional[str]]:
     raw = url.strip()
     password = None

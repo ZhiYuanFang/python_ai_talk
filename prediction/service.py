@@ -616,7 +616,7 @@ def infer_device(
             window, count, _wp = fetch_train_window(dn, catalog)
             used_current_model = True
 
-        # 推理 JSON 含关闭根；推演开关只影响 Go 推送过滤与前端卡面。
+        # 推理 JSON 含全部已发生叶；本机推演开关只影响客户端卡面。
         # 时刻推理钉该叶上次开始。过点超过 12 小时的叶在 infer_online 出口省略。
         # 进度告警只在非预约 CUD 时按当时墙钟重算。
         query_at = int(time.time())
