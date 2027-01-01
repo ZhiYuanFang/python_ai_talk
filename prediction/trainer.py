@@ -10,7 +10,7 @@
 时刻头标签是下一次真实开始相对固定原点的小时，出口直接还原为 unix 秒。
 时刻头在该叶自己发生时取样，并在两次发生之间、对该叶可见的其它记录上补中间样本。
 中间样本查询锚仍为该叶上次开始，历史含这条中间记录，标签仍是下一次完整时刻。
-推理查询锚为该叶上次开始；过点后仍给出该点，直到该叶再次记下。
+推理查询锚为该叶上次开始；过点未满 12 小时仍给出该点，过点超过 12 小时则省略该叶。
 特征含该叶可见事件最近 32 条的 id、用量、用时、开始钟点，以及查询锚钟点。
 可见集合为该叶自身加上目录里「影响本事件的事件」；空名单只看自身。
 进度头按根学习到某钟点的累计次数、用量或用时。
@@ -59,6 +59,8 @@ _HOUR_SCALE = 3600.0
 _CLOCK_SCALE = 1.0
 _AMOUNT_SCALE = 1.0
 _PROGRESS_DAYS = 7
+# 过点超过 12 小时的非预约叶不再出口；等于 now-12h 仍返回。
+_STALE_OVERDUE_SEC = 12 * 3600
 
 
 def _hour_weekday(ts: int) -> Tuple[float, float]:
@@ -884,6 +886,23 @@ def _predict_leaf_item(
     return item
 
 
+def _infer_now(now: Optional[int]) -> int:
+    """推理当下：调用方传入则用该 unix 秒，否则取当前墙钟。"""
+    if now is not None:
+        try:
+            ts = int(now)
+        except (TypeError, ValueError):
+            ts = 0
+        if is_unix_seconds(ts):
+            return ts
+    return int(datetime.now(tz=_SHANGHAI).timestamp())
+
+
+def _stale_overdue_next_at(next_at: int, now: int) -> bool:
+    """nextAt 早于推理当下超过 12 小时则视为过期。未来点与过点未满 12 小时都保留。"""
+    return int(next_at) < int(now) - _STALE_OVERDUE_SEC
+
+
 def infer_online(
     model: Dict[str, Any],
     rows_newest_first: List[Dict[str, Any]],
@@ -895,8 +914,9 @@ def infer_online(
 
     每叶用自己的上次开始做查询锚。有子时每个能给出时刻的叶子各一条。
     每条保留叶子身份，并显式带 rootEventId。给不出晚于 lastStart 的时刻则省略该叶。
-    now 用于原因里的今日日界；时刻推理仍以该叶上次开始为查询锚。
+    过点超过 12 小时的叶也省略，不改猜更晚时刻。now 同时用于过期窗口与原因日界。
     """
+    query_now = _infer_now(now)
     ordered = sort_mixed_oldest_first(rows_newest_first)
     last_row_by_leaf: Dict[int, Dict[str, Any]] = {}
     for row in ordered:
@@ -909,6 +929,13 @@ def infer_online(
         if not item:
             continue
         root_id = catalog.root_id(leaf_id) or leaf_id
+        # 过点超过 12 小时省略；预约不套这道闸。查询锚仍是上次开始，过点未满 12 小时继续拿原猜点。
+        if (
+            not catalog.is_appointment(leaf_id)
+            and not catalog.is_appointment(root_id)
+            and _stale_overdue_next_at(int(item.get("nextAt") or 0), query_now)
+        ):
+            continue
         # 有子根只出叶子，不出根自己那一条。
         if catalog.has_children(root_id) and leaf_id == root_id:
             continue
@@ -925,7 +952,7 @@ def infer_online(
         try:
             from prediction.reason import attach_leaf_reason
 
-            attach_leaf_reason(out, model, ordered, catalog, leaf_id, now=now)
+            attach_leaf_reason(out, model, ordered, catalog, leaf_id, now=query_now)
         except Exception as exc:
             logger.warning("叶子预测原因计算失败 leaf=%d err=%s", leaf_id, exc)
         events.append(out)
