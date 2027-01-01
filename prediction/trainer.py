@@ -3,18 +3,19 @@
 
 业务说明：
 一宝宝一份时刻头；用量头、用时头按叶子分开拟合，标签不再跨叶混尺度。
-各叶用量、用时头仍使用同一套混合特征，能看见其它叶子最近已完成量。
+各叶用量、用时头按该叶可见集合构造特征；钉扎槽全局共用，不可见事件填 0。
 用量、用时样本用该条开始前历史构造特征，不把本条自己的量写入 tape 或钉扎。
 首训、维数闸重建、刷新重训与满 24 小时异步重训按当时窗口批量 fit，不再逐条 partial_fit。
 用时按小时学习，推理再乘回秒；用量保持 ml。
 时刻头标签是下一次真实开始相对固定原点的小时，出口直接还原为 unix 秒。
-时刻头在该叶自己发生时取样，并在两次发生之间的其它混合记录上补中间样本。
+时刻头在该叶自己发生时取样，并在两次发生之间、对该叶可见的其它记录上补中间样本。
 中间样本查询锚仍为该叶上次开始，历史含这条中间记录，标签仍是下一次完整时刻。
 推理查询锚为该叶上次开始；过点后仍给出该点，直到该叶再次记下。
-特征含最近 32 条混合事件的 id、用量、用时、开始钟点，以及查询锚钟点。
+特征含该叶可见事件最近 32 条的 id、用量、用时、开始钟点，以及查询锚钟点。
+可见集合为该叶自身加上目录里「影响本事件的事件」；空名单只看自身。
 进度头按根学习到某钟点的累计次数、用量或用时。
 不再构造夜间维，也不按 mergePredict 并桶。
-各用量、用时叶子最近一次已完成量钉在向量末尾，所有查询叶子共用。
+各用量、用时叶子最近一次已完成量钉在向量末尾，槽位全局共用，不可见事件填 0。
 禁止调用亲和算法，禁止 torch。
 """
 
@@ -133,12 +134,16 @@ def _pinned_recent_features(
     history_oldest_first: List[Dict[str, Any]],
     catalog: EventCatalog,
     pin_ids: Optional[List[int]] = None,
+    leaf_id: int = 0,
 ) -> List[float]:
-    """每个钉扎叶子写最近正用量、最近已结束正用时；缺项填 0。"""
+    """每个钉扎叶子写最近正用量、最近已结束正用时；不可见事件填 0。"""
     last_amt: Dict[int, float] = {}
     last_dur: Dict[int, float] = {}
+    visible = catalog.visible_event_ids(leaf_id) if int(leaf_id or 0) > 0 else None
     for row in history_oldest_first:
         eid = _event_id(row)
+        if visible is not None and eid not in visible:
+            continue
         amt = _event_number(row)
         if amt > 0:
             last_amt[eid] = float(amt)
@@ -148,6 +153,10 @@ def _pinned_recent_features(
     feats: List[float] = []
     ids = list(pin_ids) if pin_ids is not None else pin_leaf_ids(catalog, history_oldest_first)
     for eid in ids:
+        if visible is not None and eid not in visible:
+            feats.append(0.0)
+            feats.append(0.0)
+            continue
         feats.append(float(last_amt.get(eid) or 0.0) / 200.0)
         feats.append(float(last_dur.get(eid) or 0.0) / 3600.0)
     return feats
@@ -305,9 +314,14 @@ def build_features(
     query_at: int = 0,
     pin_ids: Optional[List[int]] = None,
 ) -> np.ndarray:
-    """最近 FEATURE_TAPE 条混合事件 + 查询叶子 id + 查询时刻 + 各叶最近用量用时。"""
+    """最近 FEATURE_TAPE 条该叶可见事件 + 查询叶子 id + 查询时刻 + 可见钉扎量。"""
     tape = int(FEATURE_TAPE) if int(FEATURE_TAPE) > 0 else 32
-    tail = history_oldest_first[-tape:]
+    visible_hist = [
+        row
+        for row in history_oldest_first
+        if catalog.event_visible_to_leaf(_event_id(row), leaf_id)
+    ]
+    tail = visible_hist[-tape:]
     pad = tape - len(tail)
     feats: List[float] = []
     for _ in range(pad):
@@ -320,9 +334,12 @@ def build_features(
     feats.append(qh / 24.0)
     feats.append(qw / 7.0)
     feats.append(_clock_hours(q))
-    # 各用量/用时叶最近已完成量再追加，所有查询叶子共用。
-    # 抽掉一条再推理时钉扎叶子集合跟完整窗对齐，避免特征长度漂移。
-    feats.extend(_pinned_recent_features(history_oldest_first, catalog, pin_ids=pin_ids))
+    # 钉扎槽仍按全局 pin id 排列，不可见事件填 0，避免特征维随名单变化。
+    feats.extend(
+        _pinned_recent_features(
+            history_oldest_first, catalog, pin_ids=pin_ids, leaf_id=leaf_id
+        )
+    )
     return np.array([feats], dtype=float)
 
 
@@ -477,6 +494,8 @@ def _collect_intermediate_remaining_samples(
             continue
         last_start = _last_start_before(starts, event_at)
         if last_start <= 0 or event_at <= last_start:
+            continue
+        if not catalog.event_visible_to_leaf(int(current_leaf), int(leaf_id)):
             continue
         # 标签仍是下一次完整时刻；查询锚仍钉该叶上次开始。
         _collect_remaining_samples(

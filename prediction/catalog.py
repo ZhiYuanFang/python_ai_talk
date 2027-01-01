@@ -9,6 +9,7 @@ Pro 学习与叶子推理按记录自身事件 id，不再按 mergePredict 并�
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Dict, List, Optional, Set
 
@@ -135,3 +136,55 @@ class EventCatalog:
 
     def appointment_ids(self) -> Set[int]:
         return {eid for eid in self.by_id if self.is_appointment(eid)}
+
+    def influence_event_ids(self, event_id: int) -> List[int]:
+        """影响本事件的事件。缺字段或非法值视为空名单。"""
+        item = self.get(event_id)
+        if not item:
+            return []
+        raw = item.get("influenceEventIds")
+        if raw is None:
+            raw = item.get("influence_event_ids")
+        if raw is None or raw == "":
+            return []
+        values: List[Any]
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                return []
+            if text.startswith("["):
+                try:
+                    parsed = json.loads(text)
+                except Exception:
+                    return []
+                values = parsed if isinstance(parsed, list) else []
+            else:
+                values = [p.strip() for p in text.split(",") if p.strip()]
+        elif isinstance(raw, (list, tuple)):
+            values = list(raw)
+        else:
+            return []
+        out: List[int] = []
+        seen: Set[int] = set()
+        self_id = int(event_id or 0)
+        for val in values:
+            try:
+                eid = int(val)
+            except (TypeError, ValueError):
+                continue
+            if eid <= 0 or eid == self_id or eid in seen:
+                continue
+            seen.add(eid)
+            out.append(eid)
+        return out
+
+    def visible_event_ids(self, leaf_id: int) -> Set[int]:
+        """预测叶子可见集合：自身 + 影响本事件的事件。空名单只看自身。"""
+        lid = int(leaf_id or 0)
+        ids = set(self.influence_event_ids(lid))
+        if lid > 0:
+            ids.add(lid)
+        return ids
+
+    def event_visible_to_leaf(self, event_id: int, leaf_id: int) -> bool:
+        return int(event_id or 0) in self.visible_event_ids(leaf_id)

@@ -319,6 +319,8 @@ def build_leaf_reason(
     cands: List[Dict[str, Any]] = []
     if last is not None:
         for row in _later_rows(ordered, last):
+            if not catalog.event_visible_to_leaf(_event_id(row), leaf_id):
+                continue
             remaining = _drop_row(ordered, row)
             loo_last = _last_row_for_leaf(remaining, leaf_id)
             loo = None
@@ -388,6 +390,8 @@ def build_eta_reason(
     full_dur = int(expect_end_at - start_at) if expect_end_at > start_at else 0
     cands: List[Dict[str, Any]] = []
     for row in _tape_rows(ordered):
+        if not catalog.event_visible_to_leaf(_event_id(row), leaf_id):
+            continue
         remaining = _drop_row(ordered, row)
         loo_dur = predict_leaf_duration(
             model,

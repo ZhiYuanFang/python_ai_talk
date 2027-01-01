@@ -46,7 +46,7 @@ def _int_field(row: Dict[str, Any], *keys: str) -> int:
 
 
 def fetch_event_options() -> List[Dict[str, Any]]:
-    """拉取事件目录（含 mergePredict/parentId/eventType/isAppointment）。"""
+    """拉取事件目录（含 mergePredict/parentId/eventType/isAppointment/influenceEventIds）。"""
     base = history_service_url()
     if not base:
         raise RuntimeError("未配置 HISTORY_SERVICE_URL")
