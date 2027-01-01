@@ -10,7 +10,7 @@
 时刻头标签是下一次真实开始相对固定原点的小时，出口直接还原为 unix 秒。
 时刻头在该叶自己发生时取样，并在两次发生之间、对该叶可见的其它记录上补中间样本。
 中间样本查询锚仍为该叶上次开始，历史含这条中间记录，标签仍是下一次完整时刻。
-推理查询锚为该叶上次开始；过点未满 12 小时仍给出该点，过点超过 12 小时则省略该叶。
+推理查询锚为该叶上次开始；过点不足 2 小时仍给出该点，满 2 小时且未超过 12 小时则改猜下一次，原猜点超过 12 小时则省略该叶。
 特征含该叶可见事件最近 32 条的 id、用量、用时、开始钟点，以及查询锚钟点。
 可见集合为该叶自身加上目录里「影响本事件的事件」；空名单只看自身。
 进度头按根学习到某钟点的累计次数、用量或用时。
@@ -61,6 +61,12 @@ _AMOUNT_SCALE = 1.0
 _PROGRESS_DAYS = 7
 # 过点超过 12 小时的非预约叶不再出口；等于 now-12h 仍返回。
 _STALE_OVERDUE_SEC = 12 * 3600
+# 过点满 2 小时（含）视为不再补记，改猜后面那一次。
+_SKIP_OVERDUE_SEC = 2 * 3600
+# 12 小时窗内连续改猜的上限，防止时刻头不前进时死循环。
+_MAX_OVERDUE_ROLLS = 48
+# 推理期虚拟跳过行标记；不写 Redis，也不进训练。
+_INFER_VIRTUAL_KEY = "_inferVirtual"
 
 
 def _hour_weekday(ts: int) -> Tuple[float, float]:
@@ -899,8 +905,66 @@ def _infer_now(now: Optional[int]) -> int:
 
 
 def _stale_overdue_next_at(next_at: int, now: int) -> bool:
-    """nextAt 早于推理当下超过 12 小时则视为过期。未来点与过点未满 12 小时都保留。"""
+    """原猜点早于推理当下超过 12 小时则视为过期。等于 now-12h 不因这道闸省略。"""
     return int(next_at) < int(now) - _STALE_OVERDUE_SEC
+
+
+def _skip_overdue_next_at(next_at: int, now: int) -> bool:
+    """nextAt 已早于推理当下满 2 小时（含）则视为用户不再补记该点。"""
+    return int(next_at) <= int(now) - _SKIP_OVERDUE_SEC
+
+
+def _virtual_skip_row(leaf_id: int, next_at: int) -> Dict[str, Any]:
+    """推理期虚拟上次开始：开始时刻为被跳过的猜点，用量与用时留空。"""
+    return {
+        "eventId": int(leaf_id),
+        "startTime": int(next_at),
+        "endTime": 0,
+        "eventNumber": 0,
+        _INFER_VIRTUAL_KEY: True,
+    }
+
+
+def is_infer_virtual_row(row: Dict[str, Any]) -> bool:
+    """是否为推理期虚拟跳过行。"""
+    return bool(row.get(_INFER_VIRTUAL_KEY))
+
+
+def _roll_overdue_leaf_item(
+    model: Dict[str, Any],
+    ordered: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    leaf_id: int,
+    item: Dict[str, Any],
+    now: int,
+    pin_ids: Optional[List[int]] = None,
+) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
+    """
+    原猜点超时满 2 小时后，把被跳过点当作虚拟上次开始，继续猜后面那一次。
+
+    新点仍超时满 2 小时就再跳。给不出前进点则省略该叶。出口 lastStart 仍是真实上次开始。
+    """
+    real_last_start = int(item.get("lastStart") or 0)
+    infer_ordered = list(ordered)
+    skipped = int(item.get("nextAt") or 0)
+    current = dict(item)
+    for _ in range(_MAX_OVERDUE_ROLLS):
+        phantom = _virtual_skip_row(leaf_id, skipped)
+        infer_ordered = infer_ordered + [phantom]
+        guessed = _predict_leaf_item(
+            model, infer_ordered, catalog, leaf_id, phantom, pin_ids=pin_ids
+        )
+        if not guessed:
+            return None
+        new_next = int(guessed.get("nextAt") or 0)
+        if new_next <= skipped:
+            return None
+        guessed["lastStart"] = real_last_start
+        current = guessed
+        if not _skip_overdue_next_at(new_next, now):
+            return current, infer_ordered
+        skipped = new_next
+    return None
 
 
 def infer_online(
@@ -914,10 +978,11 @@ def infer_online(
 
     每叶用自己的上次开始做查询锚。有子时每个能给出时刻的叶子各一条。
     每条保留叶子身份，并显式带 rootEventId。给不出晚于 lastStart 的时刻则省略该叶。
-    过点超过 12 小时的叶也省略，不改猜更晚时刻。now 同时用于过期窗口与原因日界。
+    原猜点超过 12 小时省略；满 2 小时且未超过 12 小时则改猜下一次。now 同时用于过期窗口与原因日界。
     """
     query_now = _infer_now(now)
     ordered = sort_mixed_oldest_first(rows_newest_first)
+    pin_ids = pin_leaf_ids(catalog, ordered)
     last_row_by_leaf: Dict[int, Dict[str, Any]] = {}
     for row in ordered:
         leaf_id = _leaf_key(_event_id(row))
@@ -925,17 +990,24 @@ def infer_online(
             last_row_by_leaf[leaf_id] = row
     events: List[Dict[str, Any]] = []
     for leaf_id, last in last_row_by_leaf.items():
-        item = _predict_leaf_item(model, ordered, catalog, leaf_id, last)
+        item = _predict_leaf_item(model, ordered, catalog, leaf_id, last, pin_ids=pin_ids)
         if not item:
             continue
         root_id = catalog.root_id(leaf_id) or leaf_id
-        # 过点超过 12 小时省略；预约不套这道闸。查询锚仍是上次开始，过点未满 12 小时继续拿原猜点。
-        if (
-            not catalog.is_appointment(leaf_id)
-            and not catalog.is_appointment(root_id)
-            and _stale_overdue_next_at(int(item.get("nextAt") or 0), query_now)
-        ):
+        reason_ordered = ordered
+        is_appt = catalog.is_appointment(leaf_id) or catalog.is_appointment(root_id)
+        orig_next = int(item.get("nextAt") or 0)
+        # 12 小时省略看原猜点；超过则不改猜。预约不套过点闸。
+        if not is_appt and _stale_overdue_next_at(orig_next, query_now):
             continue
+        # 满 2 小时且未超过 12 小时：虚拟上次开始改猜后面那一次。
+        if not is_appt and _skip_overdue_next_at(orig_next, query_now):
+            rolled = _roll_overdue_leaf_item(
+                model, ordered, catalog, leaf_id, item, query_now, pin_ids=pin_ids
+            )
+            if not rolled:
+                continue
+            item, reason_ordered = rolled
         # 有子根只出叶子，不出根自己那一条。
         if catalog.has_children(root_id) and leaf_id == root_id:
             continue
@@ -952,7 +1024,15 @@ def infer_online(
         try:
             from prediction.reason import attach_leaf_reason
 
-            attach_leaf_reason(out, model, ordered, catalog, leaf_id, now=query_now)
+            attach_leaf_reason(
+                out,
+                model,
+                reason_ordered,
+                catalog,
+                leaf_id,
+                now=query_now,
+                real_ordered=ordered,
+            )
         except Exception as exc:
             logger.warning("叶子预测原因计算失败 leaf=%d err=%s", leaf_id, exc)
         events.append(out)

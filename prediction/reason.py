@@ -2,7 +2,7 @@
 本来预计与今日综合因素的钟点原因
 
 业务说明：
-当前预计用该叶自身加影响名单的完整可见窗。
+当前预计用该叶自身加影响名单的完整可见窗；过点满 2 小时改猜后，原因跟改猜后的推理窗。
 本来预计用同一套按叶头，保留该叶自身记录与今日之前的关联其它事件。
 综合因素只取今日关联其它记录，最多 3 条，可含该叶上次开始之前的今日记录。
 摘要按本来预计、综合因素、当前时刻与用量或用时来写。
@@ -31,6 +31,7 @@ from prediction.trainer import (
     _duration_sec,
     _predict_leaf_item,
     _shanghai_day_start,
+    is_infer_virtual_row,
     pin_leaf_ids,
     predict_leaf_duration,
 )
@@ -162,7 +163,9 @@ def _recent_starts(ordered: List[Dict[str, Any]], leaf_id: int, limit: int = 3) 
     starts = [
         _start_time(row)
         for row in ordered
-        if _event_id(row) == int(leaf_id) and is_unix_seconds(_start_time(row))
+        if _event_id(row) == int(leaf_id)
+        and is_unix_seconds(_start_time(row))
+        and not is_infer_virtual_row(row)
     ]
     return starts[-limit:]
 
@@ -347,9 +350,11 @@ def build_leaf_reason(
     catalog: EventCatalog,
     leaf_id: int,
     now: Optional[int] = None,
+    real_ordered: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """完整窗得到当前预计后，用习惯窗同一套头给出本来预计。"""
-    pin_ids = pin_leaf_ids(catalog, ordered)
+    """完整窗得到当前预计后，用习惯窗同一套头给出本来预计。改猜后 ordered 为推理窗。"""
+    pin_src = real_ordered if real_ordered is not None else ordered
+    pin_ids = pin_leaf_ids(catalog, pin_src)
     full_next = int(item.get("nextAt") or 0)
     last = _last_row_for_leaf(ordered, leaf_id)
     today_start = _shanghai_day_start(_infer_now(now))
@@ -400,7 +405,7 @@ def build_leaf_reason(
         if unit:
             conclusion["expectUnit"] = unit
     reason = {
-        "usual": _usual_block(model, ordered, catalog, leaf_id),
+        "usual": _usual_block(model, pin_src, catalog, leaf_id),
         "baseline": _copy_expect(baseline_item),
         "influences": _rank_leaf_influences(cands),
         "conclusion": conclusion,
@@ -416,11 +421,12 @@ def attach_leaf_reason(
     catalog: EventCatalog,
     leaf_id: int,
     now: Optional[int] = None,
+    real_ordered: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     if int(item.get("nextAt") or 0) <= 0:
         return
     item["reason"] = build_leaf_reason(
-        item, model, ordered, catalog, leaf_id, now=now
+        item, model, ordered, catalog, leaf_id, now=now, real_ordered=real_ordered
     )
 
 
