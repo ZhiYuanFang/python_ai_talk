@@ -1,10 +1,11 @@
 """
-本来预计与其它事件的钟点原因
+本来预计与综合因素的钟点原因
 
 业务说明：
-本来预计用截至该叶上次开始的历史再推理。当前预计用完整窗。
-其它事件只取上次开始之后、对时刻推动最大的最多 3 条。
-摘要按本来预计、出现的情况、调整后的时刻与用量或用时来写。
+当前预计用该叶自身加影响名单的完整可见窗。
+本来预计用同一套按叶头，推理时只留该叶自己的记录。
+综合因素取当次综合特征里的其它可见记录，最多 3 条，可含上次开始之前的记录。
+摘要按本来预计、综合因素、当前时刻与用量或用时来写。
 不写中位间隔，也不写 nextAt 减 lastStart。
 """
 
@@ -44,6 +45,85 @@ def _tape_rows(ordered: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     if tape <= 0:
         tape = 32
     return list(ordered[-tape:])
+
+
+def _visible_hist(
+    ordered: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    leaf_id: int,
+) -> List[Dict[str, Any]]:
+    """该叶综合推理能看见的记录：自身加影响名单。"""
+    return [
+        row
+        for row in ordered
+        if catalog.event_visible_to_leaf(_event_id(row), leaf_id)
+    ]
+
+
+def _visible_tape_rows(
+    ordered: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    leaf_id: int,
+) -> List[Dict[str, Any]]:
+    tape = int(FEATURE_TAPE) if int(FEATURE_TAPE) > 0 else 32
+    if tape <= 0:
+        tape = 32
+    return _visible_hist(ordered, catalog, leaf_id)[-tape:]
+
+
+def _self_only_history(ordered: List[Dict[str, Any]], leaf_id: int) -> List[Dict[str, Any]]:
+    """只留该叶自己的记录，供本来预计再推理。"""
+    lid = int(leaf_id)
+    return [row for row in ordered if _event_id(row) == lid]
+
+
+def _row_key(row: Dict[str, Any]) -> Tuple[str, Any]:
+    hid = _history_id(row)
+    if hid > 0:
+        return ("h", hid)
+    return ("o", id(row))
+
+
+def _other_visible_feature_rows(
+    ordered: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    leaf_id: int,
+) -> List[Dict[str, Any]]:
+    """
+    当次综合特征里的其它可见记录。
+
+    含可见 tape 中的其它事件，以及为该叶钉住的其它事件最近用量或用时来源。
+    """
+    lid = int(leaf_id)
+    out: List[Dict[str, Any]] = []
+    seen = set()
+
+    def add(row: Dict[str, Any]) -> None:
+        eid = _event_id(row)
+        if eid == lid or not catalog.event_visible_to_leaf(eid, lid):
+            return
+        key = _row_key(row)
+        if key in seen:
+            return
+        seen.add(key)
+        out.append(row)
+
+    for row in _visible_tape_rows(ordered, catalog, lid):
+        add(row)
+    last_amt: Dict[int, Dict[str, Any]] = {}
+    last_dur: Dict[int, Dict[str, Any]] = {}
+    for row in ordered:
+        eid = _event_id(row)
+        if not catalog.event_visible_to_leaf(eid, lid):
+            continue
+        if float(_event_number(row) or 0) > 0:
+            last_amt[eid] = row
+        if _duration_sec(row) > 0:
+            last_dur[eid] = row
+    for mapping in (last_amt, last_dur):
+        for row in mapping.values():
+            add(row)
+    return out
 
 
 def _drop_row(ordered: List[Dict[str, Any]], dropped: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -212,24 +292,24 @@ def _leaf_summary(reason: Dict[str, Any]) -> str:
     base_expect = _expect_phrase(baseline)
     now_expect = _expect_phrase(conclusion)
     influences = list(reason.get("influences") or [])
-    changed = base_at > 0 and (
-        base_at != next_at or base_expect != now_expect
-    )
-    if influences and changed:
+    if influences:
         names = []
         for inf in influences[:_TOP_N]:
             title = str(inf.get("title") or inf.get("eventId") or "记录")
             names.append(f"{_clock_phrase(int(inf.get('startAt') or 0))} {title}".strip())
         situation = "、".join(names)
-        base_bits = [f"本来预计 {_clock_phrase(base_at)} 发生"]
-        if base_expect:
-            base_bits.append(base_expect)
-        now_bits = [f"所以预计会调整为 {_clock_phrase(next_at)}"]
+        if base_at > 0:
+            base_bits = [f"本来预计 {_clock_phrase(base_at)} 发生"]
+            if base_expect:
+                base_bits.append(base_expect)
+        else:
+            base_bits = ["本来预计暂无"]
+        now_bits = [f"当前预计 {_clock_phrase(next_at)}"]
         if now_expect:
             now_bits.append(now_expect)
         return (
-            f"{'，'.join(base_bits)}。但因为出现 {situation}，综合行为习惯，"
-            f"判断会导致本次时刻或用量用时变化，{'，'.join(now_bits)}。"
+            f"{'，'.join(base_bits)}。综合因素 {situation}。"
+            f"{'，'.join(now_bits)}。"
         )
     usual = reason.get("usual") or {}
     clocks = [_clock_phrase(int(ts)) for ts in list(usual.get("recentStarts") or []) if int(ts or 0) > 0]
@@ -237,6 +317,8 @@ def _leaf_summary(reason: Dict[str, Any]) -> str:
     now_bits = [f"本次预计 {_clock_phrase(next_at)}"]
     if now_expect:
         now_bits.append(now_expect)
+    if base_at > 0:
+        return f"本来预计 {_clock_phrase(base_at)}。{habit}。{'，'.join(now_bits)}。"
     return f"{habit}。{'，'.join(now_bits)}。"
 
 
@@ -269,21 +351,6 @@ def _eta_summary(reason: Dict[str, Any]) -> str:
     return f"{usual_text}。影响：{inf_text}。{concl_text}。"
 
 
-def _history_until_last(ordered: List[Dict[str, Any]], last: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """截至该叶上次开始那一行，不含之后的其它记录。"""
-    for idx, row in enumerate(ordered):
-        if row is last:
-            return list(ordered[: idx + 1])
-    return list(ordered)
-
-
-def _later_rows(ordered: List[Dict[str, Any]], last: Dict[str, Any]) -> List[Dict[str, Any]]:
-    for idx, row in enumerate(ordered):
-        if row is last:
-            return list(ordered[idx + 1 :])
-    return []
-
-
 def _copy_expect(src: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {"nextAt": int(src.get("nextAt") or 0)}
     kind = str(src.get("expectKind") or "").strip()
@@ -306,26 +373,30 @@ def build_leaf_reason(
     catalog: EventCatalog,
     leaf_id: int,
 ) -> Dict[str, Any]:
-    """完整窗得到当前预计后，用截至上次开始的历史给出本来预计。"""
+    """完整窗得到当前预计后，用只留该叶自身记录的同一套头给出本来预计。"""
     pin_ids = pin_leaf_ids(catalog, ordered)
     full_next = int(item.get("nextAt") or 0)
     last = _last_row_for_leaf(ordered, leaf_id)
-    baseline_item: Dict[str, Any] = dict(item)
+    factor_rows = _other_visible_feature_rows(ordered, catalog, leaf_id)
+    baseline_item: Dict[str, Any] = {"nextAt": 0}
     if last is not None:
-        baseline_hist = _history_until_last(ordered, last)
-        guessed = _predict_leaf_item(model, baseline_hist, catalog, leaf_id, last, pin_ids=pin_ids)
-        if guessed:
-            baseline_item = guessed
+        if not factor_rows:
+            # 当次综合特征没有其它可见事件时，本来预计等于当前预计。
+            baseline_item = dict(item)
+        else:
+            self_hist = _self_only_history(ordered, leaf_id)
+            guessed = _predict_leaf_item(
+                model, self_hist, catalog, leaf_id, last, pin_ids=pin_ids
+            )
+            if guessed:
+                baseline_item = guessed
     cands: List[Dict[str, Any]] = []
     if last is not None:
-        for row in _later_rows(ordered, last):
-            if not catalog.event_visible_to_leaf(_event_id(row), leaf_id):
-                continue
+        for row in factor_rows:
             remaining = _drop_row(ordered, row)
-            loo_last = _last_row_for_leaf(remaining, leaf_id)
-            loo = None
-            if loo_last is not None:
-                loo = _predict_leaf_item(model, remaining, catalog, leaf_id, loo_last, pin_ids=pin_ids)
+            loo = _predict_leaf_item(
+                model, remaining, catalog, leaf_id, last, pin_ids=pin_ids
+            )
             inf = _influence_identity(row, catalog)
             if not loo:
                 inf["nextAt"] = 0
