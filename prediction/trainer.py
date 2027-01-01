@@ -895,9 +895,8 @@ def infer_online(
 
     每叶用自己的上次开始做查询锚。有子时每个能给出时刻的叶子各一条。
     每条保留叶子身份，并显式带 rootEventId。给不出晚于 lastStart 的时刻则省略该叶。
-    now 仅保留调用兼容，时刻推理不再使用墙钟。
+    now 用于原因里的今日日界；时刻推理仍以该叶上次开始为查询锚。
     """
-    del now
     ordered = sort_mixed_oldest_first(rows_newest_first)
     last_row_by_leaf: Dict[int, Dict[str, Any]] = {}
     for row in ordered:
@@ -926,7 +925,7 @@ def infer_online(
         try:
             from prediction.reason import attach_leaf_reason
 
-            attach_leaf_reason(out, model, ordered, catalog, leaf_id)
+            attach_leaf_reason(out, model, ordered, catalog, leaf_id, now=now)
         except Exception as exc:
             logger.warning("叶子预测原因计算失败 leaf=%d err=%s", leaf_id, exc)
         events.append(out)

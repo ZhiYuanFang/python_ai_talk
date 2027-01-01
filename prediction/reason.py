@@ -1,10 +1,10 @@
 """
-本来预计与综合因素的钟点原因
+本来预计与今日综合因素的钟点原因
 
 业务说明：
 当前预计用该叶自身加影响名单的完整可见窗。
-本来预计用同一套按叶头，推理时只留该叶自己的记录。
-综合因素取当次综合特征里的其它可见记录，最多 3 条，可含上次开始之前的记录。
+本来预计用同一套按叶头，保留该叶自身记录与今日之前的关联其它事件。
+综合因素只取今日关联其它记录，最多 3 条，可含该叶上次开始之前的今日记录。
 摘要按本来预计、综合因素、当前时刻与用量或用时来写。
 不写中位间隔，也不写 nextAt 减 lastStart。
 """
@@ -30,6 +30,7 @@ from prediction.time_units import is_duration_seconds, is_unix_seconds
 from prediction.trainer import (
     _duration_sec,
     _predict_leaf_item,
+    _shanghai_day_start,
     pin_leaf_ids,
     predict_leaf_duration,
 )
@@ -47,82 +48,55 @@ def _tape_rows(ordered: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return list(ordered[-tape:])
 
 
-def _visible_hist(
+def _infer_now(now: Optional[int] = None) -> int:
+    """推理当下；未传入合法 unix 秒时用上海当前时刻。"""
+    if now is not None and is_unix_seconds(int(now)):
+        return int(now)
+    return int(datetime.now(tz=_SHANGHAI).timestamp())
+
+
+def _habit_history(
     ordered: List[Dict[str, Any]],
     catalog: EventCatalog,
     leaf_id: int,
-) -> List[Dict[str, Any]]:
-    """该叶综合推理能看见的记录：自身加影响名单。"""
-    return [
-        row
-        for row in ordered
-        if catalog.event_visible_to_leaf(_event_id(row), leaf_id)
-    ]
-
-
-def _visible_tape_rows(
-    ordered: List[Dict[str, Any]],
-    catalog: EventCatalog,
-    leaf_id: int,
-) -> List[Dict[str, Any]]:
-    tape = int(FEATURE_TAPE) if int(FEATURE_TAPE) > 0 else 32
-    if tape <= 0:
-        tape = 32
-    return _visible_hist(ordered, catalog, leaf_id)[-tape:]
-
-
-def _self_only_history(ordered: List[Dict[str, Any]], leaf_id: int) -> List[Dict[str, Any]]:
-    """只留该叶自己的记录，供本来预计再推理。"""
-    lid = int(leaf_id)
-    return [row for row in ordered if _event_id(row) == lid]
-
-
-def _row_key(row: Dict[str, Any]) -> Tuple[str, Any]:
-    hid = _history_id(row)
-    if hid > 0:
-        return ("h", hid)
-    return ("o", id(row))
-
-
-def _other_visible_feature_rows(
-    ordered: List[Dict[str, Any]],
-    catalog: EventCatalog,
-    leaf_id: int,
+    today_start: int,
 ) -> List[Dict[str, Any]]:
     """
-    当次综合特征里的其它可见记录。
+    本来预计习惯窗：该叶自己的全部记录，加上今日之前的关联其它事件。
 
-    含可见 tape 中的其它事件，以及为该叶钉住的其它事件最近用量或用时来源。
+    今日关联其它事件不进入习惯窗，留给综合因素。
     """
     lid = int(leaf_id)
     out: List[Dict[str, Any]] = []
-    seen = set()
-
-    def add(row: Dict[str, Any]) -> None:
-        eid = _event_id(row)
-        if eid == lid or not catalog.event_visible_to_leaf(eid, lid):
-            return
-        key = _row_key(row)
-        if key in seen:
-            return
-        seen.add(key)
-        out.append(row)
-
-    for row in _visible_tape_rows(ordered, catalog, lid):
-        add(row)
-    last_amt: Dict[int, Dict[str, Any]] = {}
-    last_dur: Dict[int, Dict[str, Any]] = {}
     for row in ordered:
         eid = _event_id(row)
+        if eid == lid:
+            out.append(row)
+            continue
         if not catalog.event_visible_to_leaf(eid, lid):
             continue
-        if float(_event_number(row) or 0) > 0:
-            last_amt[eid] = row
-        if _duration_sec(row) > 0:
-            last_dur[eid] = row
-    for mapping in (last_amt, last_dur):
-        for row in mapping.values():
-            add(row)
+        start = _start_time(row)
+        if is_unix_seconds(start) and int(start) < int(today_start):
+            out.append(row)
+    return out
+
+
+def _today_related_other_rows(
+    ordered: List[Dict[str, Any]],
+    catalog: EventCatalog,
+    leaf_id: int,
+    today_start: int,
+) -> List[Dict[str, Any]]:
+    """今日关联其它记录：影响名单内、开始时刻落在今日，含该叶上次开始之前的今日记录。"""
+    lid = int(leaf_id)
+    out: List[Dict[str, Any]] = []
+    for row in ordered:
+        eid = _event_id(row)
+        if eid == lid or not catalog.event_visible_to_leaf(eid, lid):
+            continue
+        start = _start_time(row)
+        if is_unix_seconds(start) and int(start) >= int(today_start):
+            out.append(row)
     return out
 
 
@@ -372,21 +346,23 @@ def build_leaf_reason(
     ordered: List[Dict[str, Any]],
     catalog: EventCatalog,
     leaf_id: int,
+    now: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """完整窗得到当前预计后，用只留该叶自身记录的同一套头给出本来预计。"""
+    """完整窗得到当前预计后，用习惯窗同一套头给出本来预计。"""
     pin_ids = pin_leaf_ids(catalog, ordered)
     full_next = int(item.get("nextAt") or 0)
     last = _last_row_for_leaf(ordered, leaf_id)
-    factor_rows = _other_visible_feature_rows(ordered, catalog, leaf_id)
+    today_start = _shanghai_day_start(_infer_now(now))
+    factor_rows = _today_related_other_rows(ordered, catalog, leaf_id, today_start)
     baseline_item: Dict[str, Any] = {"nextAt": 0}
     if last is not None:
         if not factor_rows:
-            # 当次综合特征没有其它可见事件时，本来预计等于当前预计。
+            # 今日没有关联其它事件时，习惯窗与综合窗一致，本来预计等于当前预计。
             baseline_item = dict(item)
         else:
-            self_hist = _self_only_history(ordered, leaf_id)
+            habit_hist = _habit_history(ordered, catalog, leaf_id, today_start)
             guessed = _predict_leaf_item(
-                model, self_hist, catalog, leaf_id, last, pin_ids=pin_ids
+                model, habit_hist, catalog, leaf_id, last, pin_ids=pin_ids
             )
             if guessed:
                 baseline_item = guessed
@@ -439,10 +415,13 @@ def attach_leaf_reason(
     ordered: List[Dict[str, Any]],
     catalog: EventCatalog,
     leaf_id: int,
+    now: Optional[int] = None,
 ) -> None:
     if int(item.get("nextAt") or 0) <= 0:
         return
-    item["reason"] = build_leaf_reason(item, model, ordered, catalog, leaf_id)
+    item["reason"] = build_leaf_reason(
+        item, model, ordered, catalog, leaf_id, now=now
+    )
 
 
 def build_eta_reason(

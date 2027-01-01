@@ -619,7 +619,7 @@ def infer_device(
         # 推理 JSON 含关闭根；推演开关只影响 Go 推送过滤与前端卡面。
         # 时刻推理钉该叶上次开始。进度告警只在非预约 CUD 时按当时墙钟重算。
         query_at = int(time.time())
-        raw_events = infer_online(model, window, catalog)
+        raw_events = infer_online(model, window, catalog, now=query_at)
         public_events: List[Dict[str, Any]] = []
         for item in raw_events:
             decorated = _decorate_item(item, catalog, int(item.get("eventId") or 0))
