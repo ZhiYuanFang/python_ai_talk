@@ -5,8 +5,8 @@
 当前预计用该叶自身加影响名单的完整可见窗；过点满 2 小时改猜后，原因跟改猜后的推理窗。
 本来预计用同一套按叶头，保留该叶自身记录与今日之前的关联其它事件。
 综合因素只取今日关联其它记录，最多 3 条，可含该叶上次开始之前的今日记录。
-摘要按本来预计、综合因素、当前时刻与用量或用时来写。
-不写中位间隔，也不写 nextAt 减 lastStart。
+摘要写成给用户看的白话：本来预计、合成一句的综合因素、当前预计，并说明早晚或多或少。
+不写中位间隔，也不写抽掉一条后的秒差。
 """
 
 from __future__ import annotations
@@ -261,71 +261,103 @@ def _clock_phrase(ts: int) -> str:
     return clock or "未知时刻"
 
 
+def _factor_situation(influences: List[Dict[str, Any]]) -> str:
+    """把最多 3 条因素合成一句，每条仍带钟点与事件名。"""
+    names = []
+    for inf in list(influences or [])[:_TOP_N]:
+        title = str(inf.get("title") or inf.get("eventId") or "记录")
+        names.append(f"{_clock_phrase(int(inf.get('startAt') or 0))} {title}".strip())
+    return "、".join(names)
+
+
+def _expect_change_dir(baseline: Dict[str, Any], conclusion: Dict[str, Any]) -> int:
+    """当前用量或用时相对本来预计：多了为 1，少了为 -1，没变为 0。"""
+    base_kind = str(baseline.get("expectKind") or "").strip()
+    now_kind = str(conclusion.get("expectKind") or "").strip()
+    if base_kind == "amount" or now_kind == "amount":
+        base_amt = int(round(float(baseline.get("expectAmount") or 0)))
+        now_amt = int(round(float(conclusion.get("expectAmount") or 0)))
+        if base_amt > 0 and now_amt > 0:
+            if now_amt > base_amt:
+                return 1
+            if now_amt < base_amt:
+                return -1
+    if base_kind == "duration" or now_kind == "duration":
+        base_dur = int(baseline.get("expectDurationSec") or 0)
+        now_dur = int(conclusion.get("expectDurationSec") or 0)
+        if base_dur > 0 and now_dur > 0:
+            if now_dur > base_dur:
+                return 1
+            if now_dur < base_dur:
+                return -1
+    return 0
+
+
+def _leaf_adjust_phrase(baseline: Dict[str, Any], conclusion: Dict[str, Any]) -> str:
+    """按本来预计与当前预计说明往后、往前，或多了、少了。不报秒差。"""
+    base_at = int(baseline.get("nextAt") or 0)
+    next_at = int(conclusion.get("nextAt") or 0)
+    clock = _clock_phrase(next_at)
+    now_expect = _expect_phrase(conclusion)
+    expect_tail = f"，{now_expect}" if now_expect else ""
+    expect_dir = _expect_change_dir(baseline, conclusion)
+    more_less = ""
+    if expect_dir > 0:
+        more_less = "，比本来预计多了"
+    elif expect_dir < 0:
+        more_less = "，比本来预计少了"
+    if base_at > 0 and next_at > base_at:
+        return f"往后调到 {clock}{expect_tail}{more_less}"
+    if base_at > 0 and next_at > 0 and next_at < base_at:
+        return f"往前调到 {clock}{expect_tail}{more_less}"
+    if expect_dir != 0:
+        return f"时刻仍是 {clock}{expect_tail}{more_less}"
+    if next_at > 0:
+        return f"当前仍按 {clock} 预计{expect_tail}"
+    return f"当前预计已给出{expect_tail}"
+
+
 def _leaf_summary(reason: Dict[str, Any]) -> str:
     baseline = reason.get("baseline") or {}
     conclusion = reason.get("conclusion") or {}
     base_at = int(baseline.get("nextAt") or 0)
-    next_at = int(conclusion.get("nextAt") or 0)
     base_expect = _expect_phrase(baseline)
-    now_expect = _expect_phrase(conclusion)
     influences = list(reason.get("influences") or [])
-    if influences:
-        names = []
-        for inf in influences[:_TOP_N]:
-            title = str(inf.get("title") or inf.get("eventId") or "记录")
-            names.append(f"{_clock_phrase(int(inf.get('startAt') or 0))} {title}".strip())
-        situation = "、".join(names)
-        if base_at > 0:
-            base_bits = [f"本来预计 {_clock_phrase(base_at)} 发生"]
-            if base_expect:
-                base_bits.append(base_expect)
-        else:
-            base_bits = ["本来预计暂无"]
-        now_bits = [f"当前预计 {_clock_phrase(next_at)}"]
-        if now_expect:
-            now_bits.append(now_expect)
-        return (
-            f"{'，'.join(base_bits)}。综合因素 {situation}。"
-            f"{'，'.join(now_bits)}。"
-        )
-    usual = reason.get("usual") or {}
-    clocks = [_clock_phrase(int(ts)) for ts in list(usual.get("recentStarts") or []) if int(ts or 0) > 0]
-    habit = f"近几次开始 {'、'.join(clocks)}" if clocks else "已有该事件记录"
-    now_bits = [f"本次预计 {_clock_phrase(next_at)}"]
-    if now_expect:
-        now_bits.append(now_expect)
     if base_at > 0:
-        return f"本来预计 {_clock_phrase(base_at)}。{habit}。{'，'.join(now_bits)}。"
-    return f"{habit}。{'，'.join(now_bits)}。"
+        base_bits = [f"本来预计 {_clock_phrase(base_at)}"]
+        if base_expect:
+            base_bits.append(base_expect)
+        base_text = "，".join(base_bits)
+    else:
+        base_text = "本来预计暂无"
+    adjust = _leaf_adjust_phrase(baseline, conclusion)
+    situation = _factor_situation(influences)
+    # 有综合因素时合成一句，并保留各条钟点；没有因素时不编造「因为」。
+    if situation:
+        return f"{base_text}。因为 {situation}，所以{adjust}。"
+    return f"{base_text}。{adjust}。"
 
 
 def _eta_summary(reason: Dict[str, Any]) -> str:
     usual = reason.get("usual") or {}
     conclusion = reason.get("conclusion") or {}
     dur = int(usual.get("durationSec") or 0)
-    usual_text = f"已观察用时约 {_fmt_sec(dur)}" if dur > 0 else "已观察用时样本不足"
+    usual_text = f"已观察用时约 {_fmt_sec(dur)}" if dur > 0 else ""
     end_at = int(conclusion.get("expectEndAt") or 0)
     clock = _fmt_clock(end_at)
     expect_dur = int(conclusion.get("expectDurationSec") or 0)
-    concl_bits: List[str] = []
-    if clock:
-        concl_bits.append(f"本次预计 {clock} 结束")
+    end_text = f"这次预计 {clock} 结束" if clock else "这次已给出预计结束"
     if expect_dur > 0:
-        concl_bits.append(f"用时约 {_fmt_sec(expect_dur)}")
-    influences = list(reason.get("influences") or [])
-    inf_bits: List[str] = []
-    for inf in influences[:_TOP_N]:
-        title = str(inf.get("title") or inf.get("eventId") or "记录")
-        clock_inf = _fmt_clock(int(inf.get("startAt") or 0))
-        delta = int(inf.get("expectEndAtDeltaSec") or 0)
-        if inf.get("droppedPoint"):
-            inf_bits.append(f"抽掉 {title} {clock_inf} 后本次结束点消失".strip())
-        else:
-            sign = "+" if delta > 0 else ""
-            inf_bits.append(f"抽掉 {title} {clock_inf} 后结束时刻变化 {sign}{delta} 秒".strip())
-    inf_text = "；".join(inf_bits) if inf_bits else "近窗抽掉后变化不明显"
-    concl_text = "，".join(concl_bits) if concl_bits else "本次已给出预计结束"
-    return f"{usual_text}。影响：{inf_text}。{concl_text}。"
+        end_text = f"{end_text}，用时约 {_fmt_sec(expect_dur)}"
+    situation = _factor_situation(list(reason.get("influences") or []))
+    # 进行中原因改成白话，不写抽掉或秒差。
+    if situation:
+        body = f"结合 {situation}，{end_text}"
+    else:
+        body = end_text
+    if usual_text:
+        return f"{usual_text}。{body}。"
+    return f"{body}。"
 
 
 def _copy_expect(src: Dict[str, Any]) -> Dict[str, Any]:

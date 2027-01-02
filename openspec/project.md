@@ -47,6 +47,7 @@
 - system 提示词落在各模块 `prompts/system.py`；禁止恢复 tip / 外置 prompt 飞轮 → 见 `clinic` / `care-alert` / `llm-runtime`
 - 对外 SSE 真流式；喂养意图链路 `thinking_enabled=False` → `llm-runtime` / `feeding-intent`
 - 不生成、不改动测试文件 → 变更 tasks 不得写测试任务
+- 验证过程不自启动项目；交给用户手动启动验收 → 见 `.cursor/rules/no-auto-start-verify.mdc`
 - 业务逻辑中文注释；按 `feeding` / `clinic` / `care_alert` / `growth_trajectory` / `shared` 分目录
 - 禁止跨业务模块直接导入；共享放 `shared`
 
@@ -56,3 +57,4 @@
 - 是否误用已删除的 `v*.md` 巨石或 `sync_specs_to_version.py`。
 - 归档是否合并（或 skip-specs）并删除 change，而非堆 `changes/archive/`。
 - 意图 miss 对外话术 / 预测合并 / 双服务镜像 tag 等是否对照对应域与活跃 change。
+- 默认实现 / apply 是否未自启动项目做验证；代码完成后是否交给用户手动启动验收。

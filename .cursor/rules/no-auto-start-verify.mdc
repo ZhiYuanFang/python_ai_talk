@@ -1,0 +1,17 @@
+---
+description: 验证过程禁止自启动项目，交给用户手动启动验收
+alwaysApply: true
+---
+
+# 禁止自启动项目做验证
+
+实现、apply 与手工核对完成后，**交给用户自己启动项目验收**。启动项目检测非常耗时，实现者不得代为拉起。
+
+除非用户在本轮对话明确要求，实现者 **MUST NOT** 为验证而自启动项目，包括：
+
+- 启动 `python-prediction`、`python-ai-talk`、uvicorn、FastAPI 或同等 Python 服务
+- 启动 Go voice / gateway / Hub 或同等后端进程
+- 执行 `flutter run`（含 Chrome / Web / 桌面 / 真机 / 模拟器）
+- `docker compose up`、打开浏览器点选页面，或同等会拉起整套运行环境的操作
+
+允许：读代码、静态检查（如 `dart analyze`）、不拉起服务的本地函数调用。用户明确要求启动项目时，才可按该请求执行。
